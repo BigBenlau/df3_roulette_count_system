@@ -7,7 +7,7 @@ services:
     environment:
       STAFF_A_CODE: "${STAFF_A_CODE:?请先设置 STAFF_A_CODE}"
       STAFF_B_CODE: "${STAFF_B_CODE:?请先设置 STAFF_B_CODE}"
-      DF3_REWARDS_KEY: "${DF3_REWARDS_KEY:-}"
+      ROULETTE_REWARDS_KEY: "${ROULETTE_REWARDS_KEY:-}"
       COOKIE_SECURE: "${COOKIE_SECURE:-true}"
       TRUST_PROXY: "${TRUST_PROXY:-false}"
     ports:

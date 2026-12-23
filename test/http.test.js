@@ -214,14 +214,28 @@ test('登录到期后不可继续查询或标记',async t=>{
   assert.equal((await req('payout',cookie,{paid:true})).status,401)
 })
 
+test('轮询密钥校验长度、字符和独立性，配置报错只提示变量名和规则',async t=>{
+  const key='x'.repeat(32)
+  for (const rewardsKey of [key.slice(1),'x'.repeat(129),key+' ',key+'!']) {
+    assert.throws(()=>createApp({...settings,rewardsKey}),error=>
+      error.message.includes('ROULETTE_REWARDS_KEY') && !error.message.includes(rewardsKey))
+  }
+  for (const code of ['codeA','codeB'])
+    assert.throws(()=>createApp({...settings,rewardsKey:key,[code]:key}),/ROULETTE_REWARDS_KEY/)
+  for (const rewardsKey of ['Ab9_'.repeat(8),'a-Z0'.repeat(32)]) {
+    const req=await service(t,{rewardsKey})
+    assert.equal((await req('v1/rewards/poll','',{}, {'X-Roulette-Key':rewardsKey})).status,200)
+  }
+})
+
 test('轮询凭据与登录隔离，空密钥默认关闭，拒绝错误或有歧义的报告',async t=>{
   const rewardsKey='x'.repeat(64)
-  assert.throws(()=>createApp({...settings,rewardsKey:'short'}))
-  assert.throws(()=>createApp({...settings,rewardsKey,codeA:rewardsKey}))
   const disabled=await service(t)
   const path='v1/rewards/poll'
   const headers={'X-Roulette-Key':rewardsKey}
-  assert.equal((await disabled(path,'',{},headers)).status,403)
+  const off=await disabled(path,'',{},headers)
+  assert.equal(off.status,403)
+  assert.deepEqual(off.body,{error:'poll_disabled'})
   const change={action:'auto',modeVersion:0,confirmed:true}
   const admin=(await disabled('login','',{code:settings.codeA})).cookie
   assert.equal((await disabled('rewards',admin,change)).status,409)

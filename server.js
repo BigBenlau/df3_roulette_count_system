@@ -46,7 +46,7 @@ export function createApp({codeA,codeB,filename,rewardsKey='',secure=true,trustP
     throw new Error('请在服务器设置两组不同的英数字符编号 STAFF_A_CODE 和 STAFF_B_CODE')
   const credentials = [digest(codeA),digest(codeB)]
   if (rewardsKey && (!/^[a-zA-Z0-9_-]{32,128}$/.test(rewardsKey) || [codeA,codeB].includes(rewardsKey)))
-    throw new Error('DF3_REWARDS_KEY 应为独立的 32 至 128 位随机字母、数字、下划线或连字符')
+    throw new Error('ROULETTE_REWARDS_KEY 应为独立的 32 至 128 位随机字母、数字、下划线或连字符')
   const serviceKey=rewardsKey && digest(rewardsKey)
   const store = new Store(filename,clock)
   const sessions = new Map()
@@ -253,7 +253,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
   process.umask(0o077)
   const server = createApp({
     codeA:env.STAFF_A_CODE,codeB:env.STAFF_B_CODE,filename:env.DB_PATH || './data/df3.sqlite',
-    secure:env.COOKIE_SECURE!=='false',trustProxy:env.TRUST_PROXY==='true',rewardsKey:env.DF3_REWARDS_KEY
+    secure:env.COOKIE_SECURE!=='false',trustProxy:env.TRUST_PROXY==='true',rewardsKey:env.ROULETTE_REWARDS_KEY
   })
   server.listen(Number(env.PORT || 3000),env.HOST || '127.0.0.1',()=>{
     console.log('DF3 服务已启动，端口 ' + server.address().port)

@@ -23,6 +23,7 @@ if [ "$1" = network ]; then echo "$NETWORK"; fi
     return result.stdout+result.stderr
   }
   const path=join(cwd,'.env'),output=run('init'),env=readFileSync(path,'utf8')
+  assert.match(env,/^ROULETTE_REWARDS_KEY=$/m)
   const codes=env.match(/[a-f0-9]{24}/g)
   assert.equal(new Set(codes).size,2)
   assert.equal(statSync(path).mode & 0o777,0o600)

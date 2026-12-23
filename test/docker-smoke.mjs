@@ -6,7 +6,7 @@ import {strict as assert} from 'node:assert'
 const random=()=>randomBytes(10).toString('hex')
 const project='df3_check_'+random()
 const port=process.env.TEST_PORT || '37275'
-const env={...process.env,STAFF_A_CODE:random(),STAFF_B_CODE:random(),DF3_REWARDS_KEY:random()+random(),COMPOSE_PROJECT_NAME:project,
+const env={...process.env,STAFF_A_CODE:random(),STAFF_B_CODE:random(),ROULETTE_REWARDS_KEY:random()+random(),COMPOSE_PROJECT_NAME:project,
   DATA_VOLUME:project+'_data',APP_PORT:port,COOKIE_SECURE:'false',TRUST_PROXY:'false'}
 function compose(args,input) {
   return execFileSync('docker',['compose','-f','compose.yaml','-p',project,...args],{
@@ -75,7 +75,7 @@ try {
   assert.deepEqual([current.bets[0].player,current.bets[0].position],['008','00'])
   const poll=async data=>{
     const result=await fetch(base+'/api/v1/rewards/poll',{method:'POST',body:JSON.stringify(data),
-      headers:{'Content-Type':'application/json','X-Roulette-Key':env.DF3_REWARDS_KEY}})
+      headers:{'Content-Type':'application/json','X-Roulette-Key':env.ROULETTE_REWARDS_KEY}})
     assert.equal(result.status,200)
     return result.json()
   }

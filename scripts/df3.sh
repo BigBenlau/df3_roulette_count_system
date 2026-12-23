@@ -14,7 +14,7 @@ case "${1:-}" in
         # 禁止覆盖并发创建的配置。终端不打印登录编号。
         set -C
         printf '%s\n' "STAFF_A_CODE=$main_code" "STAFF_B_CODE=$payout_code" \
-            'DF3_REWARDS_KEY=' 'DATA_VOLUME=df3_scoring_data' > .env
+            'ROULETTE_REWARDS_KEY=' 'DATA_VOLUME=df3_scoring_data' > .env
         echo '已创建私有 .env，登录编号仅在本机读取。'
         ;;
     check) compose config --quiet && echo 'DF3 配置通过。' ;;

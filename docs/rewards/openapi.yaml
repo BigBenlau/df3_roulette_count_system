@@ -96,7 +96,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
         '403':
-          description: 此来源或凭据无权运行该动作。
+          description: poll_disabled 表示服务器未配置轮询密钥。跨站请求也会被拒绝。
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
@@ -133,7 +133,7 @@ components:
       type: apiKey
       in: header
       name: X-Roulette-Key
-      description: 专用服务凭据，与工作人员登录及测试环境分开。
+      description: 值与 roulette 服务器的 ROULETTE_REWARDS_KEY 相同。与工作人员登录及其他环境的凭据分开。
   schemas:
     Player:
       type: string
