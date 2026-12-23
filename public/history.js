@@ -1,11 +1,22 @@
 import {deliveryPanel} from './delivery.js'
 import {playerNumber} from './rules.js'
-import {historyView,historyResults,roundDetail,logView,batchView,payoutSummary,
+import {historyView,historyResults,roundDetail,logView,batchView,payoutLines,cancelSummary,
   sum,balanceView,transferView,statsView,renderStats} from './ui.js'
 
 const $=s=>document.querySelector(s)
 const first=map=>map.values().next().value
 const key='df3-payout'
+
+// 只在展开时渲染局次，避免逐次勾选时反复创建整天的明细。
+function renderBar(box,html,day,entries) {
+  const open=!!box.querySelector('details[open]')
+  box.innerHTML=html
+  const details=box.querySelector('details'), lines=box.querySelector('.receipt')
+  details.ontoggle=()=>{
+    if (details.open && !lines.childElementCount) lines.innerHTML=payoutLines(day,entries)
+  }
+  details.open=open
+}
 
 // 同一登录期间保留两个页面各自的条件，切回时以服务端的最新记录校验。
 export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog,notify}) {
@@ -22,12 +33,15 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     $('#main').innerHTML=historyView()
     const form=$('#filters')
     for (const name of ['player','status','seq']) form.elements[name].value=filters[name]||''
+    const number=form.elements.player
+    number.onclick=()=>{ if (number.value.length===3) number.select() }
     if (data) dates(data)
     form.onsubmit=e=>{e.preventDefault();search()}
     form.onchange=e=>{if (e.target.tagName==='SELECT') search()}
     form.oninput=e=>{
       if (e.target.tagName!=='INPUT') return
       // 一旦开始输入新编号就撤下旧结果，不让旧接口响应重新启用派奖。
+      if (receipt) clearReceipt()
       dirty=true
       if (e.target.name==='player') selected.clear()
       showBatch()
@@ -36,7 +50,11 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       if (e.target.name==='player' && /^\d{3}$/.test(e.target.value)) search()
     }
     $('#main').onchange=toggle
-    if (requestId) waiting()
+    if (requestId) {
+      recovered=true
+      receipt=null
+      waiting()
+    }
   }
   function dates({today,days}) {
     const control=$('#filters').elements.day
@@ -47,6 +65,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     control.value=filters.day
   }
   function search(reset=false) {
+    if (receipt) clearReceipt()
     const form=$('#filters')
     const next=reset?{day:'today'}:Object.fromEntries(new FormData(form))
     if (next.player) {
@@ -73,7 +92,10 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     if (move<0) pages.pop()
     filters.before=pages.at(-1)||''
     if (move) $('#results').scrollIntoView()
-    else $('#balance').hidden=true
+    else {
+      $('#balance').hidden=true
+      $('#balance').replaceChildren()
+    }
     $('#results').innerHTML='<div class="loading">正在查询…</div>'
     expanded=[]
     data=null
@@ -82,7 +104,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
   }
   function path() {
     const params=new URLSearchParams(filters)
-    const watch=first(selected) || checking?.[0]
+    const watch=first(selected)
     if (!filters.player && watch) {
       params.set('track',watch.player)
       params.set('trackDay',watch.day)
@@ -149,15 +171,15 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       const stale=b=>valid.get(b.id)?.version!==b.version
       const removed=[...selected.values()].filter(stale)
       for (const b of removed) selected.delete(b.id)
-      if (checking?.some(b=>b.paid?awards.get(b.id)?.version!==b.version:stale(b))) {
-        closeDialog()
-        checking=null
-        notify('奖励已变更，请重新核对')
-      } else if (removed.length) notify('第 '+removed[0].seq+' 局等奖励已更新，请重新核对')
+      if (removed.length) notify('第 '+removed[0].seq+' 局等奖励已更新，请重新核对')
       else if (filters.player && previous && !requestId && data.pending.length>previous.length)
         notify('新增待派奖励，请核对后勾选')
       if (autoSelect) selectAll()
       autoSelect=false
+    }
+    if (checking && awards.get(checking.id)?.version!==checking.version) {
+      closeDialog()
+      notify('奖励已变更，请重新核对')
     }
     draw()
   }
@@ -167,17 +189,19 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
   function showBatch() {
     const box=$('#batch'), list=[...selected.values()]
     box.hidden=dirty || !list.length || !!requestId || !data
-    document.body.classList.toggle('has-batch',!box.hidden)
-    box.innerHTML=batchView(list)
+    document.body.classList.toggle('has-batch',!box.hidden || !!requestId)
+    if (box.hidden) box.replaceChildren()
+    else renderBar(box,batchView(list,filters.player),list[0].day,list)
     if ($('#subtotal')) $('#subtotal').textContent=sum(list)+' 分'
     if (data?.pending && $('[data-act=all]')) $('[data-act=all]').disabled=data.pending.length===selected.size
+    if ($('#balance [data-act=clear]')) $('#balance [data-act=clear]').disabled=!selected.size
   }
   function toggle(e) {
     const input=e.target
     if (!input.matches('input[type=checkbox]')) return
     const b=awards.get(Number(input.dataset.id))
     const prior=first(selected)
-    if (!b || b.delivery || dirty || !canWrite('payout') || requestId) {
+    if (!b || b.delivery || !data || dirty || !canWrite('payout') || (requestId && !receipt)) {
       input.checked=selected.has(b?.id)
       return
     }
@@ -185,36 +209,46 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       input.checked=false
       return notify('每次只能选择同一玩家、同一开奖日的奖励')
     }
+    if (receipt) clearReceipt()
     if (input.checked) selected.set(b.id,b)
     else selected.delete(b.id)
-    input.closest('.bet')?.classList.toggle('selected',input.checked)
+    // 同一笔可能同时出现在待派明细和展开的历史局次中。
+    for (const el of document.querySelectorAll('input[data-id="'+b.id+'"]')) {
+      el.checked=input.checked
+      el.closest('.bet')?.classList.toggle('selected',input.checked)
+    }
     showBatch()
   }
   function waiting() {
+    $('#filters').inert=true
     $('#transfer').hidden=false
     $('#transfer').innerHTML='<p>正在核对派发结果，确认前请勿转分。</p>'
-    $('#main').classList.add('transferring')
     showBatch()
   }
   function showReceipt(value) {
-    const changed=!receipt || receipt.current!==value.current || receipt.remaining!==value.remaining
+    if (receipt && receipt.current===value.current && receipt.remaining===value.remaining) return
+    const box=$('#transfer')
+    const initial=!receipt
     receipt=value
-    if (changed) {
-      $('#transfer').innerHTML=transferView(value,recovered)
-      const finishButton=$('[data-act=finish]')
-      // 避免连续两次点按直接关掉应转金额。
-      finishButton.disabled=true
-      setTimeout(()=>{ finishButton.disabled=false },450)
+    $('#filters').inert=false
+    box.classList.toggle('changed',!value.current)
+    renderBar(box,transferView(value,recovered),value.day,value.entries)
+    // 原确认按钮的位置会变成“下一位”，防止连点把转分金额直接带走。
+    if (initial && !recovered) {
+      const next=box.querySelector('[data-act=next-player]')
+      next.disabled=true
+      setTimeout(()=>{ next.disabled=false },450)
     }
   }
-  function finish() {
+  function clearReceipt() {
     sessionStorage.removeItem(key)
     receipt=requestId=null
     recovered=false
-    $('#main').classList.remove('transferring')
+    $('#filters').inert=false
     $('#transfer').hidden=true
+    $('#transfer').classList.remove('changed')
     $('#transfer').replaceChildren()
-    showBatch()
+    document.body.classList.remove('has-batch')
   }
   async function recover() {
     if (!requestId) return
@@ -222,56 +256,63 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     const {value}=await api('payout?requestId='+id)
     if (id!==requestId || !$('#transfer') || sessionStorage.getItem(key)?.split(':')[0]!==id) return
     if (value?.paid) {
-      notify()
+      if (!receipt) notify()
       selected.clear()
       showReceipt(value)
     } else {
-      finish()
+      clearReceipt()
       notify(value?'已取消派发标记':'未查到本次标记，请核对最新记录，勿转分')
     }
   }
-  function flag(entries,paid,direct=false) {
-    if (!canWrite('payout') || dirty || !data || requestId || !entries.length || entries.some(b=>!b)) return
+  function submit(entries,paid) {
+    checking=null
+    if (!canWrite('payout') || dirty || !data || (requestId && !receipt) || !entries.length) return
+    if (receipt) clearReceipt()
     const {day,player}=entries[0]
-    const send=()=>{
-      checking=null
-      if (!canWrite('payout') || requestId) return
-      // 此标识用于丢失响应后的查询，不向外部积分工具发送任何请求。
-      requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('')
-      sessionStorage.setItem(key,[requestId,player,filters.day||day].join(':'))
-      waiting()
-      window.scrollTo(0,0)
-      write('payout',{entries:entries.map(({id,version})=>({id,version})),paid,confirmed:!paid,
-        day,player,today:filters.day==='today',modeVersion:data.modeVersion,requestId},value=>{
-        selected.clear()
-        if (paid) showReceipt(value)
-        else {finish();notify('已取消派发标记')}
-      })
-    }
-    if (direct) return send()
-    checking=entries
-    dialog(paid?'确认派发':'取消已派发标记？',payoutSummary(entries,!paid),
-      paid?'确认已派发':'确认取消标记',send,!paid)
+    // 此标识用于丢失响应后的查询，不向外部积分工具发送任何请求。
+    requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('')
+    sessionStorage.setItem(key,[requestId,player,filters.day||day].join(':'))
+    waiting()
+    write('payout',{entries:entries.map(({id,version})=>({id,version})),paid,confirmed:!paid,
+      day,player,today:filters.day==='today',modeVersion:data.modeVersion,requestId},value=>{
+      selected.clear()
+      if (paid) showReceipt(value)
+      else {clearReceipt();notify('已取消派发标记')}
+    })
   }
   async function action(name,id) {
-    if (name==='finish') { finish(); return refresh(true) }
+    if (requestId && !receipt) return
     if (dirty && name!=='reset') return
     const bet=awards.get(id)
     switch(name) {
-      case 'paid': case 'cancel-paid': return flag([bet],name==='paid')
-      case 'batch': return flag([...selected.values()],true,!!filters.player)
-      case 'all': selectAll();draw();break
+      case 'cancel-paid':
+        if (!admin || !bet?.paid || !canWrite('payout')) return
+        checking=bet
+        return dialog('取消已派发标记？',cancelSummary(bet),'确认取消标记',()=>submit([bet],false),true)
+      case 'batch': return submit([...selected.values()],true)
+      case 'all':
+        if (!data || !canWrite('payout')) return
+        if (receipt) clearReceipt()
+        selectAll();draw();break
       case 'clear': selected.clear();draw();break
+      case 'dismiss-result': return clearReceipt()
       case 'older': query(1);break
       case 'newer': query(-1);break
-      case 'reset': $('#filters').reset();search(true);break
+      case 'reset': case 'next-player':
+        $('#filters').reset()
+        search(true)
+        if (name==='next-player') {
+          window.scrollTo(0,0)
+          $('#filters').elements.player.focus()
+        }
+        break
       case 'audit': {
         const {value}=await api('audit/'+id)
         if (bet && $('#results') && awards.get(id)===bet) dialog('派发操作记录',logView(bet,value))
       }
     }
   }
-  return {mount,path,update,snapshot,recover,action,dismiss:()=>{checking=null},isTransferring:()=>!!requestId}
+  return {mount,path,update,snapshot,recover,action,dismiss:()=>{checking=null},hasRequest:()=>!!requestId}
 }
 
 export function statsPage(helpers) {

@@ -113,12 +113,12 @@ function startSession(session) {
   const helpers={admin:role==='A',api,refresh,write,canWrite,dialog,closeDialog,notify}
   views={history:historyPage(helpers),stats:statsPage(helpers)}
   const hash=location.hash.slice(1)
-  enter(role==='B'||views.history.isTransferring()?'history':['stats','history'].includes(hash)?hash:'current')
+  const initial=views.history.hasRequest()?'history':'current'
+  enter(role==='B'?'history':Object.hasOwn(titles,hash)?hash:initial)
   connect()
 }
 function enter(view) {
   if (role!=='A' && view!=='history') return
-  if (view!=='history' && views.history.isTransferring()) return notify('请先完成本次派发核对')
   if (page==='history' && $('#results')) views.history.snapshot()
   page=view
   resetPage()
@@ -149,6 +149,11 @@ function network(lost) {
   $('#sync').classList.toggle('offline',lost)
   $('#sync').title=label+' · 上次同步 '+(lastSync?time(lastSync):'暂无')
   $('#network').hidden=!lost
+  if (page==='history') {
+    $('#transfer').classList.toggle('offline',lost)
+    const button=$('[data-act=batch]')
+    if (button) button.disabled=lost
+  }
   if (lost) $('#network').textContent='连接中断，数据可能已过期。暂停操作与转分。上次同步 '+(lastSync?time(lastSync):'暂无')
 }
 // WebSocket 只触发重查。收到通知时若正在保存，先等响应再合并刷新。
@@ -200,7 +205,7 @@ async function refresh(force=false) {
   try {
     const res=await request
     if (request!==pending) return
-    if (page==='history' && views.history.isTransferring()) {
+    if (page==='history' && views.history.hasRequest()) {
       await views.history.recover()
       if (request!==pending) return
     }
