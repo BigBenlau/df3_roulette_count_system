@@ -297,11 +297,11 @@ test('旧库按开奖时间重新编号，保留下注、积分、标记及未�
 test('旧版程序拒绝改写较新版本的数据库',t=>{
   const file=join(folder(t),'future.sqlite')
   const db=new DatabaseSync(file)
-  db.exec('PRAGMA user_version=3')
+  db.exec('PRAGMA user_version=4')
   db.close()
   assert.throws(()=>new Store(file),/版本较新/)
   const check=new DatabaseSync(file,{readOnly:true})
-  assert.equal(check.prepare('PRAGMA user_version').get().user_version,3)
+  assert.equal(check.prepare('PRAGMA user_version').get().user_version,4)
   check.close()
 })
 test('持久化数据库重启，两天同一人各 36 分，第二天续开第 2 局',t=>{

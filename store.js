@@ -2,20 +2,15 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { numbers, playerNumber, positions, score } from './public/rules.js'
+import { Problem, validDay } from './protocol.js'
+import { Rewards, initializeRewards } from './rewards.js'
 
-export class Problem extends Error {
-  constructor(message, status = 400) {
-    super(message)
-    this.status = status
-  }
-}
+export { Problem }
 function requireThat(valid, message, status) {
   if (!valid) throw new Problem(message, status)
 }
 export const localDay = time => new Date(time + 8 * 3600000).toISOString().slice(0,10)
 const view = 'id, day, seq, stage, finished, outcome, revision'
-const validDay = day => typeof day==='string' && /^\d{4}-\d\d-\d\d$/.test(day)
-  && Number.isFinite(Date.parse(day)) && new Date(day).toISOString().startsWith(day)
 const pageSize = 10
 const cursor = r => r ? r.id + '.' + r.revision : '0'
 const conflict = '数据已更新，请核对最新记录后再操作'
@@ -34,11 +29,15 @@ export class Store {
     this.db = new DatabaseSync(filename)
     try {
       const version=this.sql('PRAGMA user_version').get().user_version
-      if (version>2) throw new Error('数据库版本较新，请使用对应版本的程序')
+      if (version>3) throw new Error('数据库版本较新，请使用对应版本的程序')
       this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;')
       if (version===1) this.db.exec('PRAGMA foreign_keys=OFF')
-      if (version<2) this.write(()=>this.initialize(version))
+      if (version<3) this.write(()=>{
+        if (version<2) this.initialize(version)
+        initializeRewards(this.db)
+      })
       this.db.exec('PRAGMA foreign_keys=ON; CREATE INDEX IF NOT EXISTS by_batch ON payouts(batch)')
+      this.rewards=new Rewards(this)
     } catch (err) {
       this.close()
       throw err
@@ -88,7 +87,6 @@ export class Store {
       CREATE TRIGGER IF NOT EXISTS no_insert BEFORE INSERT ON bets
         WHEN (SELECT stage FROM rounds WHERE id=NEW.roundId)!='open'
         BEGIN SELECT RAISE(ABORT,'closed'); END;
-      PRAGMA user_version=2;
     `)
     if (version===1) {
       this.db.exec(`
@@ -186,8 +184,10 @@ export class Store {
         for (const bet of this.sql('SELECT id,position FROM bets WHERE roundId=?').all(r.id)) {
           update.run(score(bet.position,outcome),bet.id)
         }
+        const seq=this.nextSeq(day)
         this.sql(`UPDATE rounds SET stage='done',day=?,seq=?,outcome=?,finished=?,revision=revision+1 WHERE id=?`)
-          .run(day,this.nextSeq(day),outcome,now,r.id)
+          .run(day,seq,outcome,now,r.id)
+        this.rewards.enqueue(r.id,day,seq,now)
         this.summaries.clear()
         return this.current()
       }
@@ -200,7 +200,7 @@ export class Store {
   historyTag() {
     const {last,flags} = this.sql(`SELECT (SELECT COALESCE(MAX(id),0) FROM rounds WHERE stage='done') last,
       (SELECT COALESCE(MAX(id),0) FROM payouts) flags`).get()
-    return last + '-' + flags + '-' + localDay(this.clock())
+    return last + '-' + flags + '-' + localDay(this.clock()) + '-' + this.rewards.control().revision
   }
   // 日期已在开奖时按 UTC+8 写入。先按日期筛选，再对整个区间去重。
   stats({start='',end=''}={}) {
@@ -223,17 +223,22 @@ export class Store {
   reconcile() {
     return this.sql(`SELECT r.day,r.seq FROM rounds r JOIN bets b ON b.roundId=r.id
       LEFT JOIN payouts p ON p.id=(SELECT MAX(id) FROM payouts WHERE betId=b.id)
+      LEFT JOIN reward_jobs j ON j.betId=b.id
       WHERE r.stage='done' GROUP BY r.id
       HAVING SUM(b.points)<>SUM(b.points*COALESCE(p.newStatus,0))+SUM(b.points*(1-b.paid))
         OR MAX(b.points IS NULL OR b.version<>COALESCE(p.version,0)
           OR b.paid<>COALESCE(p.newStatus,0) OR (b.points=0 AND p.id IS NOT NULL)
-          OR (b.paid=1 AND b.paidAt<>p.time))
+          OR (b.paid=1 AND b.paidAt<>p.time)
+          OR (j.state IS NOT NULL AND j.state<>'manual' AND
+            (j.roundId<>r.id OR (j.state='confirmed')<>b.paid OR j.confirmedAt IS NOT b.paidAt
+              OR (b.paid AND (p.batch<>j.ref OR p.method NOT IN ('auto','verified'))))))
       ORDER BY r.id`).all()
   }
   pending(player,day) {
     // 所选日期的全量待派明细不受历史列表分页、局号或派发状态过滤影响。
-    return this.sql(`SELECT b.id,b.version,b.player,b.points,r.seq,r.day FROM bets b
-      JOIN rounds r ON b.roundId=r.id WHERE b.player=? AND r.day=? AND r.stage='done'
+    return this.sql(`SELECT b.id,b.version,b.player,b.points,r.seq,r.day,NULLIF(j.state,'manual') delivery FROM bets b
+      JOIN rounds r ON b.roundId=r.id LEFT JOIN reward_jobs j ON j.betId=b.id
+      WHERE b.player=? AND r.day=? AND r.stage='done'
       AND b.points>0 AND b.paid=0 ORDER BY r.seq DESC`).all(player,day)
   }
   history({day='',player,seq,status,before,track,trackDay}) {
@@ -263,14 +268,18 @@ export class Store {
     const more = rounds.length>pageSize
     if (more) rounds.pop()
     const ids = rounds.map(r=>r.id)
-    const bets = this.sql(`SELECT roundId,id,player,position,points,paid,version FROM bets b
+    const bets = this.sql(`SELECT b.roundId,b.id,b.player,b.position,b.points,b.paid,b.version,
+      NULLIF(j.state,'manual') delivery FROM bets b LEFT JOIN reward_jobs j ON j.betId=b.id
       WHERE b.roundId IN (SELECT value FROM json_each(?)) ${filter} ORDER BY points DESC,player`)
       .all(JSON.stringify(ids),...params)
     const grouped = Map.groupBy(bets,b=>b.roundId)
     for (const round of rounds) round.bets = grouped.get(round.id) ?? []
-    const pending=player ? this.pending(playerNumber(player),day||today)
+    const unpaid=player ? this.pending(playerNumber(player),day||today)
       : track ? this.pending(playerNumber(track),trackDay) : undefined
-    return {today,days,rounds,more,pending}
+    const pending=unpaid?.filter(b=>!b.delivery)
+    const held=unpaid?.filter(b=>b.delivery)
+    const {mode,version:modeVersion}=this.rewards.control()
+    return {today,days,rounds,more,pending,held,mode,modeVersion}
   }
   // 只用本次请求对应的日志核实超时结果，不能把别台设备的成功当成本次成功。
   receipt(batch) {
@@ -280,11 +289,12 @@ export class Store {
     if (!entries.length) return null
     const {player,day,paid}=entries[0]
     const {remaining}=this.sql(`SELECT COALESCE(SUM(b.points),0) remaining
-      FROM bets b JOIN rounds r ON b.roundId=r.id WHERE b.player=? AND r.day=? AND b.paid=0`).get(player,day)
+      FROM bets b JOIN rounds r ON b.roundId=r.id LEFT JOIN reward_jobs j ON j.betId=b.id
+      WHERE b.player=? AND r.day=? AND b.paid=0 AND (j.state IS NULL OR j.state='manual')`).get(player,day)
     return {player,day,remaining,paid:!!paid,current:entries.every(e=>e.current),
       total:entries.reduce((n,e)=>n+e.points,0),entries:entries.map(({seq,points})=>({seq,points}))}
   }
-  payout({entries,paid,confirmed,player,day,today},batch,role='A') {
+  payout({entries,paid,confirmed,player,day,today,modeVersion},batch,role='A') {
     requireThat(role==='A' || (role==='B' && paid===true),'无权取消派发标记',403)
     requireThat(Array.isArray(entries) && entries.length && entries.every(e=>e &&
       Number.isSafeInteger(e.id) && Number.isSafeInteger(e.version)),'请选择奖励记录')
@@ -292,14 +302,17 @@ export class Store {
     requireThat(new Set(entries.map(e=>e.id)).size===entries.length,'不能重复选择同一笔奖励')
     return this.write(() => {
       const now = this.clock()
+      if (modeVersion!==undefined) requireThat(modeVersion===this.rewards.control().version,'派发模式已变化，请重新核对',409)
       if (today) requireThat(day===localDay(now),'已跨日，请重新选择开奖日期',409)
-      const get = this.sql(`SELECT b.*,r.day FROM bets b JOIN rounds r ON r.id=b.roundId WHERE b.id=? AND r.stage='done'`)
+      const get = this.sql(`SELECT b.*,r.day,j.state FROM bets b JOIN rounds r ON r.id=b.roundId
+        LEFT JOIN reward_jobs j ON j.betId=b.id WHERE b.id=? AND r.stage='done'`)
       const update = this.sql('UPDATE bets SET paid=?,paidAt=?,version=version+1 WHERE id=?')
       const log = this.sql(`INSERT INTO payouts(betId,time,role,method,oldStatus,newStatus,batch,version)
         VALUES(?,?,?,?,?,?,?,?)`)
       for (const item of entries) {
         const bet = get.get(item.id)
         requireThat(bet && bet.points>0,'只可标记已中奖记录')
+        requireThat(!bet.state || bet.state==='manual','自动派发记录不可手动标记或取消，请核对最新状态',409)
         requireThat(player===undefined || player===bet.player,'批量标记仅限同一玩家')
         requireThat(bet.version===item.version && bet.paid!==Number(paid),conflict,409)
         player = bet.player

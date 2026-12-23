@@ -624,3 +624,11 @@ dialog p {margin-top:15px}
   #batch .link {padding-inline:2px}
   #batch {font-size:13px;gap:5px}
 }
+
+/* 自动任务只读，与可手动转分的勾选区分开。 */
+#delivery {margin-top:16px;display:grid;gap:10px;overflow-wrap:anywhere}
+#delivery .records {max-height:45dvh}
+#delivery .records>div {display:grid;gap:5px}
+#delivery summary,.held summary {font-size:14px;font-weight:600;padding:10px 0}
+.held {color:var(--ruby);border-top:1px solid var(--border)}
+.held .row {min-height:38px}

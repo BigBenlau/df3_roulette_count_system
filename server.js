@@ -5,13 +5,14 @@ import { readFileSync, statfsSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { pathToFileURL } from 'node:url'
 import { Problem, Store, localDay } from './store.js'
+import { parsePoll } from './protocol.js'
 
 const tokenOf = req => req.headers.cookie?.match(/(?:^|;\s*)df3_session=([a-f0-9]{64})(?:;|$)/)?.[1]
 const digest = value => createHash('sha256').update(value).digest()
 const validCode = value => typeof value==='string' && /^[A-Za-z0-9]+$/.test(value)
 const types = {html:'text/html',css:'text/css',js:'text/javascript',svg:'image/svg+xml',jpg:'image/jpeg'}
 const assets = new Map()
-for (const file of ['index.html','styles.css','app.js','history.js','rules.js','board.js','icons.svg','brand.svg','winter.jpg','ui.js']) {
+for (const file of ['index.html','styles.css','app.js','history.js','delivery.js','rules.js','board.js','icons.svg','brand.svg','winter.jpg','ui.js']) {
   const bytes = readFileSync(new URL('./public/'+file,import.meta.url))
   assets.set(file==='index.html'?'/':'/'+file,{bytes,type:types[file.split('.').pop()]})
 }
@@ -19,8 +20,10 @@ const send = (res,status,obj) => {
   res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'})
   res.end(JSON.stringify(obj))
 }
-async function body(req) {
-  if (req.headers['x-df3']!=='1' || req.headers['content-type']?.split(';')[0]!=='application/json')
+async function body(req,poll=false) {
+  const json=req.headers['content-type']?.split(';')[0].trim().toLowerCase()==='application/json'
+  if (poll && !json) throw new Problem('application/json required',415)
+  if (!poll && (req.headers['x-df3']!=='1' || !json))
     throw new Problem('请从本站提交操作',403)
   if (req.headers['sec-fetch-site']==='cross-site') throw new Problem('禁止跨站操作',403)
   const chunks = []
@@ -30,16 +33,21 @@ async function body(req) {
     if (length>131072) throw new Problem('提交内容过大',413)
     chunks.push(buf)
   }
+  const bytes=Buffer.concat(chunks)
+  if (poll) return parsePoll(bytes)
   let data
-  try { data = JSON.parse(Buffer.concat(chunks)) } catch {}
+  try { data = JSON.parse(bytes) } catch {}
   if (!data || typeof data!=='object' || Array.isArray(data)) throw new Problem('请求格式无效')
   return data
 }
 
-export function createApp({codeA,codeB,filename,secure=true,trustProxy=false,clock=Date.now}) {
+export function createApp({codeA,codeB,filename,rewardsKey='',secure=true,trustProxy=false,clock=Date.now}) {
   if (!validCode(codeA) || !validCode(codeB) || codeA===codeB)
     throw new Error('请在服务器设置两组不同的英数字符编号 STAFF_A_CODE 和 STAFF_B_CODE')
   const credentials = [digest(codeA),digest(codeB)]
+  if (rewardsKey && (!/^[a-zA-Z0-9_-]{32,128}$/.test(rewardsKey) || [codeA,codeB].includes(rewardsKey)))
+    throw new Error('DF3_REWARDS_KEY 应为独立的 32 至 128 位随机字母、数字、下划线或连字符')
+  const serviceKey=rewardsKey && digest(rewardsKey)
   const store = new Store(filename,clock)
   const sessions = new Map()
   const attempts = new Map()
@@ -96,6 +104,15 @@ export function createApp({codeA,codeB,filename,secure=true,trustProxy=false,clo
         store.sql('SELECT id FROM rounds ORDER BY id DESC LIMIT 1').get()
         const ok=filename===':memory:' || statfsSync(filename).bavail>0
         return send(res,ok?200:503,{ok})
+      }
+      // 服务凭据只能领取及确认，不能作为工作人员会话。网页会话同样不能代替服务凭据。
+      if (path==='/api/v1/rewards/poll') {
+        if (!post) throw new Problem('POST required',405)
+        if (!serviceKey) throw new Problem('poll_disabled',403)
+        if (!timingSafeEqual(serviceKey,digest(req.headers['x-df3-key']||''))) throw new Problem('unauthorized',401)
+        const result=store.rewards.poll(await body(req,true))
+        if (result.changed) notify('payout')
+        return send(res,result.status,result.body)
       }
       const token = tokenOf(req)
       const data = post ? await body(req) : null
@@ -155,13 +172,18 @@ export function createApp({codeA,codeB,filename,secure=true,trustProxy=false,clo
         if (prior) throw new Problem('请求已处理，请核对记录',409)
         if (!/^\d{3}$/.test(data.player) || typeof data.day!=='string' || typeof data.today!=='boolean')
           throw new Problem('请核对玩家及开奖日期')
-        const result=store.payout(data,batch,role)
+        const result=store.payout({modeVersion:0,...data},batch,role)
         notify('payout')
         return send(res,200,result)
       }
       if (role!=='A') throw new Problem('当前权限无法执行此操作',403)
-      if (get && path==='/api/stats') return sync('s'+queryTag(),()=>({
-        today:localDay(clock()),stats:store.stats(params)
+      if (post && path==='/api/rewards') {
+        store.rewards.manage(data,!!serviceKey)
+        notify('payout')
+        return send(res,200,{})
+      }
+      if (get && path==='/api/stats') return sync(['s',queryTag(),store.rewards.lastPoll,store.rewards.online,!!serviceKey].join('-'),()=>({
+        today:localDay(clock()),stats:store.stats(params),rewards:store.rewards.status(!!serviceKey,Number(params.jobs||1))
       }))
       if (get && path==='/api/check') return send(res,200,store.reconcile())
       if (get && path==='/api/current') return sync('r'+store.currentTag(),()=>store.current())
@@ -203,7 +225,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
   process.umask(0o077)
   const server = createApp({
     codeA:env.STAFF_A_CODE,codeB:env.STAFF_B_CODE,filename:env.DB_PATH || './data/df3.sqlite',
-    secure:env.COOKIE_SECURE!=='false',trustProxy:env.TRUST_PROXY==='true'
+    secure:env.COOKIE_SECURE!=='false',trustProxy:env.TRUST_PROXY==='true',rewardsKey:env.DF3_REWARDS_KEY
   })
   server.listen(Number(env.PORT || 3000),env.HOST || '127.0.0.1',()=>{
     console.log('DF3 服务已启动，端口 ' + server.address().port)

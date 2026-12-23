@@ -10,10 +10,11 @@ if test -n "$gateway_root"; then
     done
 fi
 mkdir -m 0700 "$out"
-mkdir -p "$out/df3/public" "$out/df3/scripts"
+mkdir -p "$out/df3/public" "$out/df3/scripts" "$out/df3/docs/rewards"
 for file in Dockerfile .dockerignore compose.yaml compose.gateway.yaml package.json package-lock.json \
-    server.js store.js README.md DEPLOY-SHARED-NGINX.md scripts/df3.sh scripts/check-https.js \
-    public/index.html public/app.js public/board.js public/history.js public/ui.js public/rules.js \
+    server.js store.js rewards.js protocol.js README.md DEPLOY-SHARED-NGINX.md scripts/df3.sh scripts/check-https.js \
+    docs/rewards/README.md docs/rewards/openapi.yaml \
+    public/index.html public/app.js public/board.js public/history.js public/delivery.js public/ui.js public/rules.js \
     public/styles.css public/icons.svg public/brand.svg public/winter.jpg; do
     install -m 0644 "$file" "$out/df3/$file"
 done

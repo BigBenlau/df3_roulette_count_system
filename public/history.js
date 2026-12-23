@@ -1,3 +1,4 @@
+import {deliveryPanel} from './delivery.js'
 import {playerNumber} from './rules.js'
 import {historyView,historyResults,roundDetail,logView,batchView,payoutSummary,
   sum,balanceView,transferView,statsView,renderStats} from './ui.js'
@@ -95,6 +96,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     const anchor=[...document.querySelectorAll('.history-round')].find(n=>n.getBoundingClientRect().bottom>0)
     const top=anchor?.getBoundingClientRect().top
     if ($('.history-round')) snapshot()
+    $('#auto-mode').hidden=data.mode!=='auto'
     $('#results').innerHTML=historyResults(data,filters)
     for (const el of document.querySelectorAll('.history-round')) {
       const r=data.rounds.find(r=>r.id===Number(el.dataset.round))
@@ -109,7 +111,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     box.hidden=!filters.player
     if (filters.player) {
       const scroll=$('.due-list')?.scrollTop||0
-      box.innerHTML=balanceView(filters.player,filters.day==='today'?data.today:filters.day,data.pending,selected)
+      box.innerHTML=balanceView(filters.player,filters.day==='today'?data.today:filters.day,data.pending,selected,data.held)
       if ($('.due-list')) $('.due-list').scrollTop=scroll
     }
     showBatch()
@@ -128,6 +130,11 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       pages.length=0
       notify('已跨日，请重新核对当天奖励')
       if (filters.before) return query()
+    }
+    if (data && data.modeVersion!==next.modeVersion) {
+      if (checking) closeDialog()
+      checking=null
+      notify('派发模式已变化，请核对后再操作')
     }
     const previous=data?.pending
     dates(next)
@@ -170,7 +177,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     if (!input.matches('input[type=checkbox]')) return
     const b=awards.get(Number(input.dataset.id))
     const prior=first(selected)
-    if (!b || dirty || !canWrite('payout') || requestId) {
+    if (!b || b.delivery || dirty || !canWrite('payout') || requestId) {
       input.checked=selected.has(b?.id)
       return
     }
@@ -235,7 +242,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       waiting()
       window.scrollTo(0,0)
       write('payout',{entries:entries.map(({id,version})=>({id,version})),paid,confirmed:!paid,
-        day,player,today:filters.day==='today',requestId},value=>{
+        day,player,today:filters.day==='today',modeVersion:data.modeVersion,requestId},value=>{
         selected.clear()
         if (paid) showReceipt(value)
         else {finish();notify('已取消派发标记')}
@@ -267,10 +274,12 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
   return {mount,path,update,snapshot,recover,action,dismiss:()=>{checking=null},isTransferring:()=>!!requestId}
 }
 
-export function statsPage({api,refresh,notify}) {
+export function statsPage(helpers) {
+  const {api,refresh,notify}=helpers
+  const delivery=deliveryPanel(helpers)
   let range={start:'today'}
   function mount() {
-    $('#main').innerHTML=statsView()
+    $('#main').innerHTML=statsView()+'<section class="panel" id="delivery"></section>'
     const form=$('#range')
     const {period,start,end}=form.elements
     period.value=range.end?'custom':range.start?'today':'all'
@@ -293,17 +302,18 @@ export function statsPage({api,refresh,notify}) {
   }
   function update(data) {
     $('#metrics').innerHTML=renderStats(data,range)
+    delivery.update(data.rewards)
     const {start,end}=$('#range').elements
     if (!start.value) start.value=data.today
     if (!end.value) end.value=data.today
     $('#checked').textContent=''
   }
-  async function action(name) {
-    if (name!=='check') return
+  async function action(name,id) {
+    if (name!=='check') return delivery.action(name,id)
     const el=$('#checked')
     el.textContent='正在核对…'
     const {value}=await api('check')
     el.textContent=value.length?'发现 '+value.length+' 局异常，首笔 '+value[0].day+' 第 '+value[0].seq+' 局':'全部记录核对一致'
   }
-  return {mount,path:()=>'stats?'+new URLSearchParams(range),update,action}
+  return {mount,path:()=>'stats?'+new URLSearchParams({...range,jobs:delivery.page()}),update,action}
 }

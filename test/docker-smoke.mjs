@@ -6,7 +6,7 @@ import {strict as assert} from 'node:assert'
 const random=()=>randomBytes(10).toString('hex')
 const project='df3_check_'+random()
 const port=process.env.TEST_PORT || '37275'
-const env={...process.env,STAFF_A_CODE:random(),STAFF_B_CODE:random(),COMPOSE_PROJECT_NAME:project,
+const env={...process.env,STAFF_A_CODE:random(),STAFF_B_CODE:random(),DF3_REWARDS_KEY:random()+random(),COMPOSE_PROJECT_NAME:project,
   DATA_VOLUME:project+'_data',APP_PORT:port,COOKIE_SECURE:'false',TRUST_PROXY:'false'}
 function compose(args,input) {
   return execFileSync('docker',['compose','-f','compose.yaml','-p',project,...args],{
@@ -70,7 +70,26 @@ try {
   assert.equal(current.round.stage,'open')
   assert.equal(current.round.seq,2)
   assert.deepEqual([current.bets[0].player,current.bets[0].position],['008','00'])
-  console.log('通过：容器重建后两日各第 1 局，已派与待派各 36 分，新局为第 2 局')
+  const poll=async data=>{
+    const result=await fetch(base+'/api/v1/rewards/poll',{method:'POST',body:JSON.stringify(data),
+      headers:{'Content-Type':'application/json','X-DF3-Key':env.DF3_REWARDS_KEY}})
+    assert.equal(result.status,200)
+    return result.json()
+  }
+  await api('rewards',newToken,{action:'auto',modeVersion:0,confirmed:true})
+  assert.deepEqual(await poll({}),{round:null})
+  let cursorAfter=current.cursor
+  for (const action of ['review','lock','draw']) {
+    cursorAfter=(await api('round',newToken,{action,cursor:cursorAfter,outcome:'00'})).cursor
+  }
+  const batch=await poll({})
+  assert.deepEqual(batch.rewards,[{player:'008',points:36,ref:'DF3-'+batch.round+'-008'}])
+  compose(['up','-d','--no-build','--force-recreate','--wait'])
+  assert.deepEqual(await poll({round:batch.round,ack:{'008':36}}),{round:null})
+  const after=await api('stats',await login(env.STAFF_A_CODE))
+  assert.equal(after.rewards.mode,'auto')
+  assert.equal(after.stats.issued,72)
+  console.log('通过：重建后保留手动历史、未完成局及自动任务，受理重启前交付的奖励确认')
 } finally {
   compose(['down','--volumes','--rmi','local'])
 }

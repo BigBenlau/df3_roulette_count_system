@@ -213,3 +213,106 @@ test('登录到期后不可继续查询或标记',async t=>{
   assert.equal((await req('history',cookie)).status,401)
   assert.equal((await req('payout',cookie,{paid:true})).status,401)
 })
+
+test('轮询凭据与登录隔离，空密钥默认关闭，拒绝错误或有歧义的报告',async t=>{
+  const rewardsKey='x'.repeat(64)
+  assert.throws(()=>createApp({...settings,rewardsKey:'short'}))
+  assert.throws(()=>createApp({...settings,rewardsKey,codeA:rewardsKey}))
+  const disabled=await service(t)
+  const path='v1/rewards/poll'
+  const headers={'X-DF3-Key':rewardsKey}
+  assert.equal((await disabled(path,'',{},headers)).status,403)
+  const change={action:'auto',modeVersion:0,confirmed:true}
+  const admin=(await disabled('login','',{code:settings.codeA})).cookie
+  assert.equal((await disabled('rewards',admin,change)).status,409)
+  const req=await service(t,{rewardsKey})
+  const a=(await req('login','',{code:settings.codeA})).cookie
+  const b=(await req('login','',{code:settings.codeB})).cookie
+  assert.equal((await req('rewards',b,change)).status,403)
+  assert.equal((await req('rewards',a,{...change,confirmed:false})).status,400)
+  assert.equal((await req('rewards',a,change)).status,200)
+  assert.equal((await req('rewards',a,change)).status,409)
+  assert.equal((await req(path,a,{})).status,401)
+  assert.equal((await req(path,'',{}, {'X-DF3-Key':settings.codeA})).status,401)
+  assert.equal((await req(path,'',null,headers)).status,405)
+  assert.equal((await req('round','',{},headers)).status,401)
+  assert.equal((await req('stats','',null,headers)).status,401)
+  assert.equal((await req('payout','',{},headers)).status,401)
+  const send=(body,type='application/json')=>fetch(req.url+'/api/'+path,{
+    method:'POST',headers:{...headers,'Content-Type':type},body
+  })
+  assert.equal((await send('{}','text/plain')).status,415)
+  assert.equal((await send(' '.repeat(131072)+'{}')).status,413)
+  for (const bad of ['', '{',Buffer.from([123,255,125]),'{"ack":{},"ack":{}}',
+    '{"round":"20261226-1","ack":{"007":2,"00\\u0037":2}}']) assert.equal((await send(bad)).status,400)
+  const round='20261226-1'
+  const fifty=Object.fromEntries(Array.from({length:50},(_,i)=>[String(i+100),36]))
+  for (const bad of [null,[],true,{round},{round,ack:null},{round,ack:[]},{round,ack:{},x:1},
+    {round,ack:{'007':'36'}},{round,ack:{'007':3}},{round,ack:{'7':2}},{round,ack:{},review:[]},
+    {round,ack:{'123':9},review:['123']},{round,ack:{},review:['007','007']},{round,ack:{},review:[123]},
+    {round,ack:fifty,review:['000']},{round:'20260230-1',ack:{}},{round:'20261226-01',ack:{}}])
+    assert.equal((await send(JSON.stringify(bad))).status,422,JSON.stringify(bad))
+  assert.equal((await send(JSON.stringify({round,ack:fifty}))).status,409)
+  const reply=await send('{}','application/json; charset=UTF-8')
+  assert.equal(reply.status,200)
+  assert.equal(reply.headers.get('cache-control'),'no-store')
+  assert.deepEqual(await reply.json(),{round:null})
+  assert.ok(!JSON.stringify((await req('stats',a)).body).includes(rewardsKey))
+})
+
+test('同端口并发轮询只领一次，自动派发防重、历史与实时通知同步',async t=>{
+  const rewardsKey='y'.repeat(64)
+  let now=Date.parse('2026-12-26T10:00:00+08:00')
+  const req=await service(t,{secure:false,rewardsKey,clock:()=>now})
+  const a=(await req('login','',{code:settings.codeA})).cookie
+  const b=(await req('login','',{code:settings.codeB})).cookie
+  const hist='history?player=7&day=today'
+  const poll=async body=>{
+    const res=await fetch(req.url+'/api/v1/rewards/poll',{method:'POST',
+      headers:{'X-DF3-Key':rewardsKey,'Content-Type':'application/json'},body:JSON.stringify(body)})
+    assert.equal(res.status,200)
+    return res.json()
+  }
+  assert.equal((await req('rewards',a,{action:'auto',modeVersion:0,confirmed:true})).status,200)
+  let cursor='0'
+  for (const action of ['start','save','review','lock','draw']) {
+    const r=await req('round',a,{action,cursor,player:'7',position:'17',outcome:'17'})
+    assert.equal(r.status,200)
+    cursor=r.body.cursor
+  }
+  const snapshot=await req(hist,b)
+  assert.equal(snapshot.body.pending.length,0)
+  const bet=snapshot.body.held[0]
+  assert.equal(bet.delivery,'queued')
+  const manual={requestId:'a'.repeat(32),day:bet.day,player:'007',today:true,paid:true,entries:[bet],modeVersion:snapshot.body.modeVersion}
+  assert.equal((await req('payout',b,manual)).status,409)
+  const ws=new WebSocket(req.url.replace('http','ws')+'/ws',{origin:req.url,headers:{cookie:b}})
+  t.after(()=>ws.terminate())
+  await once(ws,'open')
+  const messages=[]
+  ws.on('message',msg=>messages.push(String(msg)))
+  const results=await Promise.all([poll({}),poll({})])
+  assert.equal(results.filter(r=>r.round===null).length,1)
+  const round='20261226-1'
+  assert.deepEqual(results.find(r=>r.round),{round,rewards:[{player:'007',points:36,ref:'DF3-20261226-1-007'}]})
+  const delivered=await req(hist,b,null,{'If-None-Match':snapshot.headers.get('etag')})
+  assert.equal(delivered.body.held[0].delivery,'sent')
+  const ack={round,ack:{'007':36}}
+  assert.deepEqual(await Promise.all([poll(ack),poll(ack)]),[{round:null},{round:null}])
+  const done=await req(hist,b,null,{'If-None-Match':delivered.headers.get('etag')})
+  assert.deepEqual(done.body.held,[])
+  const winner=done.body.rounds[0].bets[0]
+  assert.equal(winner.paid,1)
+  assert.equal(winner.delivery,'confirmed')
+  assert.equal((await req('audit/'+winner.id,a)).body.length,1)
+  assert.equal((await req('payout',a,{...manual,paid:false,confirmed:true,entries:[winner]})).status,409)
+  const stats=await req('stats',a)
+  assert.equal(stats.body.stats.issued,36)
+  assert.equal(stats.body.rewards.online,true)
+  now+=31000
+  const next=await req('stats',a,null,{'If-None-Match':stats.headers.get('etag')})
+  assert.equal(next.body.rewards.online,false)
+  ws.close()
+  await once(ws,'close')
+  assert.deepEqual(messages,['payout','payout'])
+})

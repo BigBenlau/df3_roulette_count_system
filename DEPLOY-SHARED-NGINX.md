@@ -101,6 +101,39 @@ sh scripts/df3.sh status
 
 重新执行第 5 步的卷名检查，应显示 `df3_scoring_data` 或已配置的正式卷名。所有设备重新登录，正式库只做查询核对。
 
+## 自动派奖接入与更新
+
+沿用 HTTPS 21425、现有证书和专网。无需改变网关、发布 3000 或在积分系统开放新端口。若已限制来源，允许积分应用的实际出站 IP 访问 DF3 的 TCP 21425，并确保代理转发 `X-DF3-Key`。网页可访问不能证明积分应用所在网络可访问。
+
+### 已安装实例
+
+进入已有仓库（示例为 `/home/admin/df3_ru_system`）。在没有进行现场操作时更新。先核对当前卷、分支及工作区，保留私有 `.env`，不要重新运行 `init`。下列启动命令使用 `.env` 的卷，如正在演练，需显式使用第 5 节的 `DATA_VOLUME=df3_rehearsal` 前缀。
+
+```sh
+cd /home/admin/df3_ru_system
+git status --short --branch
+docker inspect --format '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Name}}{{end}}{{end}}' df3-app-1
+git pull --ff-only origin main
+```
+
+在私密终端运行 `openssl rand -hex 32` 生成随机值。用 `nano .env` 新增或更新唯一一行 `DF3_REWARDS_KEY=生成的值`，不要附加引号或空格。接受 32 至 128 位英文字母、数字、下划线或连字符。通过私密渠道交给积分系统维护人员。测试和正式环境的密钥、数据卷和账本分别隔离。仅使用人工流程可省略密钥。
+
+```sh
+chmod 600 .env
+sh scripts/df3.sh check
+sh scripts/df3.sh build
+sh scripts/df3.sh start
+sh scripts/df3.sh status
+```
+
+再次核验卷名，确认容器 healthy。仅更新密钥时可跳过 build，执行 start 让 Compose 重新创建配置有变的应用。只执行 restart 不加载新环境变量。重建后工作人员重新登录。首次启动升级到 SQLite 版本 3，保留已有记录，不为旧局创建任务。旧程序会拒绝此版本，出现问题可先在新版本切换全手动。
+
+### 检查与启用
+
+1. 由主控确认当前为全手动。在隔离测试环境让积分应用携带 `X-DF3-Key`，以 `application/json` 向 `https://公网IPv4:21425/api/v1/rewards/poll` 发送 `{}`。预期 HTTP 200 和 `{"round":null}`。主控打开「数据统计 → 积分派发」刷新验证最近成功轮询。**在自动模式发送空对象也会领取任务**，不要用作健康检查。
+2. 401 表示密钥不匹配或请求头未送达，403 可表示未配置密钥，404 先核对路径及部署版本。系统只显示本次进程最近一次成功轮询，超过 30 秒会提示连接异常。重启保留原有模式及任务，移除密钥仅关闭接口，不会释放在途记录。停用应先由主控切换全手动。
+3. 仅在测试环境启用自动，按[联调清单](docs/rewards/README.md#8-双方联调验收表)验证断线、丢包、重复上报、未到账和模式切换。自动确认依赖外部加分函数先按固定流水号防重并完成持久入账。确认测试通过，切换正式卷和凭据，再由主控启用。停用前核对在途项目和外部账本。
+
 ## 8. 暂停和收场
 
 短暂停用执行 `sh scripts/df3.sh stop`，恢复执行 `sh scripts/df3.sh start`。活动结束后先完成派奖核对，关闭 21425 的外部访问，再移除应用容器。
