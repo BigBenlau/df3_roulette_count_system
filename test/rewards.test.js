@@ -38,6 +38,35 @@ function setup(t,{disk=false,manual=false}={}) {
     }}
 }
 
+test('升级时只为未交付任务换号，已交付未确认的旧流水号暂停重试，历史仍可对账',t=>{
+  const s=setup(t,{disk:true})
+  // 模拟旧版已创建三笔任务，其中一笔已到账、一笔在途、一笔尚未领取。
+  const oldDraw=bets=>{
+    s.draw(bets)
+    s.db.db.exec("UPDATE reward_jobs SET ref=replace(ref,'roulette-','DF3-') WHERE state='queued'")
+  }
+  oldDraw(sample.slice(0,2))
+  const old=s.poll()
+  assert.deepEqual(s.poll({round:first,ack:{'007':36}}),idle)
+  oldDraw([sample[2]])
+  s.restart()
+  s.advance(60)
+  const pending=s.status()
+  assert.equal(pending.counts.review,1)
+  assert.equal(pending.jobs[0].ref,old.rewards[1].ref)
+  assert.equal(pending.jobs[0].reason,'legacy_ref')
+  assert.equal(s.db.sql('SELECT batch FROM payouts').get().batch,old.rewards[0].ref)
+  const next=s.poll()
+  assert.deepEqual(next.rewards,[{player:'456',points:9,ref:'roulette-20261226-2-456'}])
+  s.poll({round:next.round,ack:{'456':9}})
+  s.restart()
+  assert.deepEqual(s.poll(),idle)
+  assert.equal(s.status().events.filter(e=>e.action==='legacy_ref').length,1)
+  s.manage('verified',s.status().jobs[0])
+  assert.equal(s.db.stats().issued,63)
+  assert.deepEqual(s.db.reconcile(),[])
+})
+
 test('整局与任务原子提交，确认和领取下一批也原子提交',t=>{
   const {db,draw,poll}=setup(t)
   db.db.exec(`CREATE TRIGGER reject_job BEFORE INSERT ON reward_jobs BEGIN SELECT RAISE(ABORT,'test'); END;`)
@@ -66,9 +95,9 @@ test('部分确认、回包遗失、下一局不阻塞、重启后按原流水�
   s.draw([['789','black']])
   const original=s.poll()
   assert.deepEqual(original,{round:first,rewards:[
-    {player:'007',points:36,ref:'DF3-20261226-1-007'},
-    {player:'123',points:18,ref:'DF3-20261226-1-123'},
-    {player:'456',points:9,ref:'DF3-20261226-1-456'}
+    {player:'007',points:36,ref:'roulette-20261226-1-007'},
+    {player:'123',points:18,ref:'roulette-20261226-1-123'},
+    {player:'456',points:9,ref:'roulette-20261226-1-456'}
   ]})
   const part={round:first,ack:{'123':18,'456':9}}
   const lost=s.poll(part)
@@ -114,7 +143,7 @@ test('冲突整份不结清，单独锁定异常，保留后续证据，主控�
   assert.equal(status().counts.review,2)
   assert.equal(poll({round:first,ack:{'456':9}}).round,'20261226-2')
   assert.equal(db.stats().issued,9)
-  const job=status().jobs.find(j=>j.ref==='DF3-20261226-1-007')
+  const job=status().jobs.find(j=>j.ref==='roulette-20261226-1-007')
   assert.equal(job.reported,18)
   poll({round:first,ack:{'007':36}},409)
   assert.equal(status().events[0].points,36)
@@ -176,7 +205,7 @@ test('无人中奖按局确认，空 ack 不清除正分；跨日仍按原局识
   draw()
   assert.deepEqual(poll(),batch)
   const next=poll({round:batch.round,ack:{'007':36,'999':36,'000':36}})
-  assert.equal(next.rewards[0].ref,'DF3-20261227-1-007')
+  assert.equal(next.rewards[0].ref,'roulette-20261227-1-007')
   poll({round:next.round,ack:{'007':36}})
   assert.equal(db.stats().rounds,3)
   assert.equal(db.stats().issued,144)

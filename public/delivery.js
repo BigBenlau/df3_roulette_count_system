@@ -2,7 +2,7 @@ import {button} from './ui.js'
 
 const time=ms=>new Date(ms+28800000).toISOString().slice(5,19).replace('T',' ')
 const actions={manual:'切换全手动',auto:'启用自动',verified:'核实已到账',release:'转为手动',
-  review:'对方要求核对',conflict:'上报冲突',unknown_round:'局号未交付'}
+  review:'接入方要求核对',conflict:'上报冲突',unknown_round:'局号未交付',legacy_ref:'旧流水号待核对'}
 const prompt={
   manual:'立即停止新交付和重试。已交付的奖励仍可能到账，保持锁定。未交付和之后新开的奖励改由现场手动处理。',
   auto:'仅自动处理启用后确认开奖的新局。原有手动奖励继续按手动流程处理。请先核实外部账本、轮询和防重复加分功能。',
@@ -12,7 +12,7 @@ const prompt={
 function jobView(j,manual) {
   const held=j.state==='review'
   const attr=`data-id="${j.id}"`
-  const state=held?(j.reason==='conflict'?'上报冲突':'待核对'):manual?'已暂停重试':'待确认'
+  const state=held?(actions[j.reason]||'待核对'):manual?'已暂停重试':'待确认'
   return `<div><div class="row"><b>玩家 ${j.player} · ${j.points} 分</b>
     <span class="tag amber">${state}</span></div>
     <small>${j.ref} · 已交付 ${j.attempts} 次</small>

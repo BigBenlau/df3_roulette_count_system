@@ -41,7 +41,7 @@ async function run() {
   }
   async function poll(body={}) {
     const r=await fetch(base+'/api/v1/rewards/poll',{method:'POST',body:JSON.stringify(body),
-      headers:{'X-DF3-Key':rewardsKey,'Content-Type':'application/json'}})
+      headers:{'X-Roulette-Key':rewardsKey,'Content-Type':'application/json'}})
     assert.equal(r.status,200)
     return r.json()
   }

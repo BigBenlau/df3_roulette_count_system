@@ -14,7 +14,7 @@ security:
 paths:
   /api/v1/rewards/poll:
     post:
-      operationId: pollDF3Rewards
+      operationId: pollRouletteRewards
       summary: 上报已核实的逐笔结果，再领取同一局内的一批奖励
       description: |
         首次及空闲轮询传空对象。成功上报可以重复提交，已确认的奖励只结清一次。
@@ -65,19 +65,19 @@ paths:
                   value:
                     round: '20261226-501'
                     rewards:
-                      - {player: '007', points: 36, ref: 'DF3-20261226-501-007'}
-                      - {player: '123', points: 18, ref: 'DF3-20261226-501-123'}
-                      - {player: '456', points: 9, ref: 'DF3-20261226-501-456'}
+                      - {player: '007', points: 36, ref: 'roulette-20261226-501-007'}
+                      - {player: '123', points: 18, ref: 'roulette-20261226-501-123'}
+                      - {player: '456', points: 9, ref: 'roulette-20261226-501-456'}
                 nextRound:
                   value:
                     round: '20261226-502'
                     rewards:
-                      - {player: '789', points: 2, ref: 'DF3-20261226-502-789'}
+                      - {player: '789', points: 2, ref: 'roulette-20261226-502-789'}
                 retryBatch:
                   value:
                     round: '20261226-501'
                     rewards:
-                      - {player: '007', points: 36, ref: 'DF3-20261226-501-007'}
+                      - {player: '007', points: 36, ref: 'roulette-20261226-501-007'}
                 noWinners:
                   value:
                     round: '20261226-503'
@@ -132,7 +132,7 @@ components:
     RewardsKey:
       type: apiKey
       in: header
-      name: X-DF3-Key
+      name: X-Roulette-Key
       description: 专用服务凭据，与工作人员登录及测试环境分开。
   schemas:
     Player:
@@ -221,8 +221,8 @@ components:
           $ref: '#/components/schemas/Points'
         ref:
           type: string
-          pattern: '^DF3-[0-9]{8}-[1-9][0-9]*-[0-9]{3}$'
-          description: 格式为 DF3-<round>-<player>。请保留固定前缀及完整原值，重试、跨日及重启时不变。
+          pattern: '^roulette-[0-9]{8}-[1-9][0-9]*-[0-9]{3}$'
+          description: 格式为 roulette-<round>-<player>。请保留固定前缀及完整原值，重试、跨日及重启时不变。
     Error:
       type: object
       required: [error]

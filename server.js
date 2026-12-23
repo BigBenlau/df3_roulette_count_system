@@ -109,7 +109,7 @@ export function createApp({codeA,codeB,filename,rewardsKey='',secure=true,trustP
       if (path==='/api/v1/rewards/poll') {
         if (!post) throw new Problem('POST required',405)
         if (!serviceKey) throw new Problem('poll_disabled',403)
-        if (!timingSafeEqual(serviceKey,digest(req.headers['x-df3-key']||''))) throw new Problem('unauthorized',401)
+        if (!timingSafeEqual(serviceKey,digest(req.headers['x-roulette-key']||''))) throw new Problem('unauthorized',401)
         const result=store.rewards.poll(await body(req,true))
         if (result.changed) notify('payout')
         return send(res,result.status,result.body)

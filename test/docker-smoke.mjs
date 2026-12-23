@@ -72,7 +72,7 @@ try {
   assert.deepEqual([current.bets[0].player,current.bets[0].position],['008','00'])
   const poll=async data=>{
     const result=await fetch(base+'/api/v1/rewards/poll',{method:'POST',body:JSON.stringify(data),
-      headers:{'Content-Type':'application/json','X-DF3-Key':env.DF3_REWARDS_KEY}})
+      headers:{'Content-Type':'application/json','X-Roulette-Key':env.DF3_REWARDS_KEY}})
     assert.equal(result.status,200)
     return result.json()
   }
@@ -83,7 +83,7 @@ try {
     cursorAfter=(await api('round',newToken,{action,cursor:cursorAfter,outcome:'00'})).cursor
   }
   const batch=await poll({})
-  assert.deepEqual(batch.rewards,[{player:'008',points:36,ref:'DF3-'+batch.round+'-008'}])
+  assert.deepEqual(batch.rewards,[{player:'008',points:36,ref:'roulette-'+batch.round+'-008'}])
   compose(['up','-d','--no-build','--force-recreate','--wait'])
   assert.deepEqual(await poll({round:batch.round,ack:{'008':36}}),{round:null})
   const after=await api('stats',await login(env.STAFF_A_CODE))

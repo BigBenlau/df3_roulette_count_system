@@ -220,7 +220,7 @@ test('轮询凭据与登录隔离，空密钥默认关闭，拒绝错误或有�
   assert.throws(()=>createApp({...settings,rewardsKey,codeA:rewardsKey}))
   const disabled=await service(t)
   const path='v1/rewards/poll'
-  const headers={'X-DF3-Key':rewardsKey}
+  const headers={'X-Roulette-Key':rewardsKey}
   assert.equal((await disabled(path,'',{},headers)).status,403)
   const change={action:'auto',modeVersion:0,confirmed:true}
   const admin=(await disabled('login','',{code:settings.codeA})).cookie
@@ -233,7 +233,9 @@ test('轮询凭据与登录隔离，空密钥默认关闭，拒绝错误或有�
   assert.equal((await req('rewards',a,change)).status,200)
   assert.equal((await req('rewards',a,change)).status,409)
   assert.equal((await req(path,a,{})).status,401)
-  assert.equal((await req(path,'',{}, {'X-DF3-Key':settings.codeA})).status,401)
+  assert.equal((await req(path,'',{}, {'X-DF3-Key':rewardsKey})).status,401)
+  assert.equal((await req(path,'',{}, {'x-roulette-key':rewardsKey})).status,200)
+  assert.equal((await req(path,'',{}, {'X-Roulette-Key':settings.codeA})).status,401)
   assert.equal((await req(path,'',null,headers)).status,405)
   assert.equal((await req('round','',{},headers)).status,401)
   assert.equal((await req('stats','',null,headers)).status,401)
@@ -269,7 +271,7 @@ test('同端口并发轮询只领一次，自动派发防重、历史与实时�
   const hist='history?player=7&day=today'
   const poll=async body=>{
     const res=await fetch(req.url+'/api/v1/rewards/poll',{method:'POST',
-      headers:{'X-DF3-Key':rewardsKey,'Content-Type':'application/json'},body:JSON.stringify(body)})
+      headers:{'X-Roulette-Key':rewardsKey,'Content-Type':'application/json'},body:JSON.stringify(body)})
     assert.equal(res.status,200)
     return res.json()
   }
@@ -294,7 +296,7 @@ test('同端口并发轮询只领一次，自动派发防重、历史与实时�
   const results=await Promise.all([poll({}),poll({})])
   assert.equal(results.filter(r=>r.round===null).length,1)
   const round='20261226-1'
-  assert.deepEqual(results.find(r=>r.round),{round,rewards:[{player:'007',points:36,ref:'DF3-20261226-1-007'}]})
+  assert.deepEqual(results.find(r=>r.round),{round,rewards:[{player:'007',points:36,ref:'roulette-20261226-1-007'}]})
   const delivered=await req(hist,b,null,{'If-None-Match':snapshot.headers.get('etag')})
   assert.equal(delivered.body.held[0].delivery,'sent')
   const ack={round,ack:{'007':36}}

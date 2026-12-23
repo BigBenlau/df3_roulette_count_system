@@ -2,6 +2,7 @@ import { Problem } from './protocol.js'
 
 const delay=[30,60,120,300]
 const batchSize=10
+const refPrefix='roulette-'
 const roundName=r=>r.day.replaceAll('-','')+'-'+r.seq
 const idle={round:null}
 
@@ -42,6 +43,23 @@ export class Rewards {
   constructor(store) {
     this.store=store
     this.sql=store.sql.bind(store)
+    store.write(()=>this.upgradePendingRefs())
+  }
+  // 只给从未交付的旧任务换号。已经交付的原号必须保留，暂停重试，以免重复入账。
+  upgradePendingRefs() {
+    const jobs=this.sql(`SELECT j.id,j.attempts,r.day,r.seq,b.player FROM reward_jobs j
+      JOIN bets b ON b.id=j.betId JOIN rounds r ON r.id=j.roundId
+      WHERE j.dueAt IS NOT NULL AND j.ref NOT GLOB ?`).all(refPrefix+'*')
+    for (const job of jobs) {
+      const round=roundName(job)
+      if (job.attempts===0) {
+        this.sql('UPDATE reward_jobs SET ref=? WHERE id=?').run(refPrefix+round+'-'+job.player,job.id)
+      } else {
+        this.hold(job,'legacy_ref')
+        this.event('system','legacy_ref',round,job.player)
+      }
+    }
+    if (jobs.length) this.changed()
   }
   control() {
     return this.sql('SELECT mode,version,revision FROM reward_control WHERE id=1').get()
@@ -58,8 +76,8 @@ export class Rewards {
     if (this.control().mode!=='auto') return
     const round=roundName({day,seq})
     const added=this.sql(`INSERT INTO reward_jobs(roundId,betId,ref,state,dueAt)
-      SELECT roundId,id,'DF3-'||?||'-'||player,'queued',? FROM bets
-      WHERE roundId=? AND points>0 ORDER BY id`).run(round,now,id)
+      SELECT roundId,id,?||player,'queued',? FROM bets
+      WHERE roundId=? AND points>0 ORDER BY id`).run(refPrefix+round+'-',now,id)
     if (!added.changes) this.sql(`INSERT INTO reward_jobs(roundId,ref,state,dueAt)
       VALUES(?,?,'queued',?)`).run(id,round,now)
   }

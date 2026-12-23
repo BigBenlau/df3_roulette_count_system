@@ -14,7 +14,7 @@
 POST /api/v1/rewards/poll HTTP/1.1
 Host: roulette.example.invalid:21425
 Content-Type: application/json
-X-DF3-Key: <专用密钥>
+X-Roulette-Key: <专用密钥>
 Content-Length: 2
 
 {}
@@ -24,12 +24,12 @@ Content-Length: 2
 |---|---|
 | 地址 | `https://<主机>:21425/api/v1/rewards/poll`。使用分配给当前环境的主机和端口。 |
 | 请求 | `POST`，`Content-Type: application/json`，UTF-8 编码。即使只领取也要发送 `{}`。 |
-| 鉴权 | 每次都带 `X-DF3-Key`。此密钥仅用于轮询接口，无需 Cookie 或 WebSocket。 |
+| 鉴权 | 每次都带 `X-Roulette-Key`。此密钥仅用于轮询接口，无需 Cookie 或 WebSocket。 |
 | 请求限制 | 编码后最多 131,072 字节。禁止重复 JSON 键、未定义字段和同一请求混报多局。 |
 | 成功响应 | HTTP 200、JSON 对象、`Cache-Control: no-store`。 |
 | 轮询频率 | 建议空闲时每 2～3 秒请求一次，有工作时处理完立即上报。建议连接超时 3 秒、单次 HTTP 请求总时限 10 秒。 |
 
-测试和正式环境应分开使用密钥及防重记录。不要把密钥写入 URL、源码或日志，也不要向重定向的其他主机转发密钥。`X-DF3-Key` 和流水号前缀 `DF3-` 是 v1 的固定协议标识，请保留原拼写。
+测试和正式环境应分开使用密钥及防重记录。不要把密钥写入 URL、源码或日志，也不要向重定向的其他主机转发密钥。`X-Roulette-Key` 和流水号前缀 `roulette-` 是 v1 的固定协议标识，请保留原拼写。
 
 > **联调前先确认环境。** 在自动模式下，发送 `{}` 会领取真实任务并开始计算重试时间。若只验证连接，请在隔离测试环境切换全手动，预期得到 HTTP 200 和 `{"round":null}`。
 
@@ -59,7 +59,7 @@ Content-Length: 2
 | `rewards` | 数组 | 仅在 `round` 有值时返回。当前每批最多 10 笔，协议允许 0～50 笔。同一局可以分批返回。 |
 | `rewards[].player` | 字符串 | 三位 ASCII 数字，范围 `"000"`～`"999"`。保留前导零。 |
 | `rewards[].points` | 整数 | 本笔应发的积分增量，仅允许 `2`、`9`、`18`、`36`。 |
-| `rewards[].ref` | 字符串 | 固定为 `DF3-<round>-<player>`。每局每位玩家唯一。重试、跨日、重启后相同。 |
+| `rewards[].ref` | 字符串 | 固定为 `roulette-<round>-<player>`。每局每位玩家唯一。重试、跨日、重启后相同。 |
 
 校验日期、字段类型、分值及 `ref` 与局号和玩家的对应关系。批内不能重复出现同一玩家或流水号。若响应不完整、结构错误或出现重复项，暂停处理整批并按[错误处理](#6-错误处理)重试。不要仅凭局号跳过已经见过的局。
 
@@ -95,9 +95,9 @@ roulette 系统返回三笔奖励，共 63 分。
 {
   "round": "20261226-501",
   "rewards": [
-    {"player": "007", "points": 36, "ref": "DF3-20261226-501-007"},
-    {"player": "123", "points": 18, "ref": "DF3-20261226-501-123"},
-    {"player": "456", "points": 9, "ref": "DF3-20261226-501-456"}
+    {"player": "007", "points": 36, "ref": "roulette-20261226-501-007"},
+    {"player": "123", "points": 18, "ref": "roulette-20261226-501-123"},
+    {"player": "456", "points": 9, "ref": "roulette-20261226-501-456"}
   ]
 }
 ```
@@ -116,7 +116,7 @@ HTTP 200 响应可以直接带回第 502 局。
 {
   "round": "20261226-502",
   "rewards": [
-    {"player": "789", "points": 2, "ref": "DF3-20261226-502-789"}
+    {"player": "789", "points": 2, "ref": "roulette-20261226-502-789"}
   ]
 }
 ```
@@ -131,7 +131,7 @@ HTTP 200 响应可以直接带回第 502 局。
 {
   "round": "20261226-501",
   "rewards": [
-    {"player": "007", "points": 36, "ref": "DF3-20261226-501-007"}
+    {"player": "007", "points": 36, "ref": "roulette-20261226-501-007"}
   ]
 }
 ```
