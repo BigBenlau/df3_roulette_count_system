@@ -31,7 +31,8 @@ async function run(){
     await p.fill('#code',code)
     await p.click('#login button[type=submit]')
     await p.waitForSelector(code===codeA?'.hero,.result-banner':'#results .empty')
-    assert.equal(await p.innerText('.role'),code===codeA?'主控':'查询与派奖')
+    if (code===codeA) await p.waitForSelector('#mode:text("手动")',{state:'attached'})
+    assert.equal(await p.textContent('.role'),code===codeA?'主控 · 手动':'查询与派奖')
     assert.doesNotMatch(await p.innerText('body'),/\b[AB]\b/)
     return p
   }
@@ -312,7 +313,7 @@ async function run(){
     await a.waitForSelector('[data-act=cancel-paid]')
     for(const p of [b,c]){
       await expand(p,2)
-      await p.waitForFunction(()=>document.querySelectorAll('.status .ok').length===2)
+      await p.waitForFunction(()=>[...document.querySelectorAll('.status .amber')].filter(n=>n.textContent==='待转分').length===2)
       assert.equal(await p.locator('[data-act=cancel-paid],#metrics,[data-act=stats]').count(),0)
     }
     assert.equal(await b.inputValue('[name=player]'),'007')
@@ -422,10 +423,10 @@ async function run(){
     await a.tap('#batch summary')
     await act('batch')
     await a.waitForSelector('#transfer .transfer-line')
-    await a.waitForSelector('[data-round="14"] .status .ok')
+    await a.waitForSelector('[data-round="14"] .status .amber:text("待转分")')
     await act('older')
     await expand(a,2)
-    await a.waitForSelector('[data-round="2"] .status .ok')
+    await a.waitForSelector('[data-round="2"] .status .amber:text("待转分")')
     await act('logout')
     await act('accept')
     await a.waitForSelector('#code')
@@ -462,6 +463,7 @@ async function run(){
       assert.equal(await p.locator('#round-count').count(),0)
       assert.doesNotMatch(await p.innerText('body'),/\b[AB]\b/)
     }
+    await a.click('#advanced summary')
     await a.selectOption('[name=status]','no-win')
     await expand(a,15)
     assert.equal(await a.locator('.history-round').count(),1)

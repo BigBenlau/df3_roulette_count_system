@@ -318,3 +318,52 @@ test('同端口并发轮询只领一次，自动派发防重、历史与实时�
   await once(ws,'close')
   assert.deepEqual(messages,['payout','payout'])
 })
+
+test('同一浏览器重新登录可找回未转批次，异机隔离，主控可接管和注销会话',async t=>{
+  let now=Date.parse('2026-12-26T11:00:00+08:00')
+  const req=await service(t,{clock:()=>now})
+  const login=async(code,cookie='')=>req('login',cookie,{code})
+  const a=(await login(settings.codeA)).cookie
+  const staff=await login(settings.codeB)
+  const b=staff.cookie
+  const device=staff.headers.getSetCookie()[1].split(';')[0]
+  const c=(await login(settings.codeB)).cookie
+  for (const path of ['alerts','sessions']) {
+    assert.equal((await req(path,b)).status,403)
+    assert.equal((await req(path,device)).status,401)
+  }
+  assert.equal((await req('sessions',b,{id:1})).status,403)
+  let cursor='0'
+  for (const action of ['start','save','review','lock','draw']) {
+    cursor=(await req('round',a,{action,cursor,player:'007',position:'17',outcome:'17'})).body.cursor
+  }
+  const h=(await req('history?player=007',b)).body
+  const requestId='b'.repeat(32)
+  const mark=(await req('payout',b,{requestId,entries:h.pending,paid:true,player:'007',today:true,day:h.today})).body
+  const close={id:mark.transfer,total:36}
+  assert.equal((await req('transfer',c,close)).status,403)
+  assert.deepEqual((await req('history',c)).body.unfinished,[])
+  assert.equal((await req('payout?requestId='+requestId,c)).body,null)
+  await req('logout',b,{})
+  const again=await login(settings.codeB,device)
+  assert.equal(again.body.device,staff.body.device)
+  assert.equal((await req('payout?requestId='+requestId,again.cookie)).body.transfer,mark.transfer)
+  assert.equal((await req('history',again.cookie)).body.unfinished[0].total,36)
+  assert.equal((await req('stats',a)).body.stats.transferring,36)
+  now+=121000
+  assert.match((await req('alerts',a)).body.alerts[0],/转分/)
+  const sessions=(await req('sessions',a)).body
+  assert.ok(!JSON.stringify(sessions).includes(device.split('=')[1]))
+  const target=sessions.find(s=>s.device===again.body.device)
+  assert.equal((await req('sessions',a,{id:target.id})).status,200)
+  assert.equal((await req('history',again.cookie)).status,401)
+  assert.equal((await req('history',c)).status,200)
+  assert.equal((await req('transfer',a,close)).status,200)
+  assert.equal((await req('transfer',a,close)).status,200)
+  assert.deepEqual((await req('alerts',a)).body.alerts,[])
+  const stats=(await req('stats',a)).body
+  assert.equal(stats.stats.transferring,0)
+  assert.equal(stats.stats.issued,36)
+  assert.deepEqual(stats.rewards.unfinished,[])
+  assert.equal((await req('audit/1',a)).body[0].finished,now)
+})

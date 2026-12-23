@@ -29,12 +29,19 @@ export class Store {
     this.db = new DatabaseSync(filename)
     try {
       const version=this.sql('PRAGMA user_version').get().user_version
-      if (version>3) throw new Error('数据库版本较新，请使用对应版本的程序')
+      if (version>4) throw new Error('数据库版本较新，请使用对应版本的程序')
       this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;')
       if (version===1) this.db.exec('PRAGMA foreign_keys=OFF')
-      if (version<3) this.write(()=>{
+      if (version<4) this.write(()=>{
         if (version<2) this.initialize(version)
         initializeRewards(this.db)
+        // 旧标记没有转分凭据，保留历史原状，不生成待办或重新派发。
+        this.db.exec(`CREATE TABLE IF NOT EXISTS transfers (
+          id INTEGER PRIMARY KEY, batch TEXT NOT NULL UNIQUE, device TEXT NOT NULL, marked INTEGER NOT NULL,
+          finished INTEGER, closedBy TEXT, CHECK((finished IS NULL)=(closedBy IS NULL))
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS open_transfers ON transfers(marked) WHERE finished IS NULL;
+        PRAGMA user_version=4;`)
       })
       this.db.exec('PRAGMA foreign_keys=ON; CREATE INDEX IF NOT EXISTS by_batch ON payouts(batch)')
       this.rewards=new Rewards(this)
@@ -215,9 +222,45 @@ export class Store {
       COALESCE(SUM(b.points*(1-b.paid)),0) unpaid
       FROM rounds r LEFT JOIN bets b ON r.id=b.roundId
       WHERE r.stage='done' AND r.day BETWEEN ? AND ?`).get(start,end||'9999-12-31')
+    // 已标记积分中，区分待转、已标记但冲突、其余已结记录。待转中不重复计算冲突。
+    const range=[start,end||'9999-12-31']
+    stats.transferring=this.sql(`SELECT COALESCE(SUM(b.points),0) n FROM transfers t
+      JOIN payouts p ON p.batch=t.batch JOIN bets b ON b.id=p.betId AND b.version=p.version
+      JOIN rounds r ON r.id=b.roundId LEFT JOIN reward_jobs j ON j.betId=b.id
+      WHERE t.finished IS NULL AND j.state IS NOT 'review' AND r.day BETWEEN ? AND ?`).get(...range).n
+    stats.disputed=this.sql(`SELECT COALESCE(SUM(b.points),0) n FROM reward_jobs j
+      JOIN bets b ON b.id=j.betId JOIN rounds r ON r.id=b.roundId
+      WHERE j.state='review' AND b.paid=1 AND r.day BETWEEN ? AND ?`).get(...range).n
     if (this.summaries.size>=16) this.summaries.clear()
     this.summaries.set(key,stats)
     return stats
+  }
+  // 只核对仍然有效的标记。部分撤销或核实后，旧收据整批失效，剩余项仍可逐局核对。
+  unfinished(device=null) {
+    const rows=this.sql(`SELECT t.id,t.marked,substr(t.device,1,6) device,r.day,b.player,r.seq,b.points,
+      j.state='review' blocked FROM transfers t JOIN payouts p ON p.batch=t.batch
+      JOIN bets b ON b.id=p.betId AND b.version=p.version JOIN rounds r ON r.id=b.roundId
+      LEFT JOIN reward_jobs j ON j.betId=b.id
+      WHERE t.finished IS NULL AND b.paid=1 AND (? IS NULL OR t.device=?)
+      ORDER BY t.marked,t.id,r.seq DESC`).all(device,device)
+    return [...Map.groupBy(rows,r=>r.id).values()].map(group=>{
+      const {id,marked,device,day,player}=group[0]
+      return {id,marked,device,day,player,blocked:group.some(r=>r.blocked),
+        total:group.reduce((n,r)=>n+r.points,0),entries:group.map(({seq,points})=>({seq,points}))}
+    })
+  }
+  finishTransfer({id,total},device,role) {
+    requireThat(Number.isSafeInteger(id) && Number.isSafeInteger(total),'请核对转分批次')
+    return this.write(()=>{
+      const row=this.sql('SELECT device,finished FROM transfers WHERE id=?').get(id)
+      requireThat(row && (role==='A' || row.device===device),'无权处理该批次',403)
+      if (row.finished!==null) return
+      const batch=this.unfinished(row.device).find(t=>t.id===id)
+      requireThat(batch && !batch.blocked && batch.total===total,'批次已变更或存在冲突，请暂停转分并核对',409)
+      this.sql('UPDATE transfers SET finished=?,closedBy=? WHERE id=?').run(this.clock(),device,id)
+      this.summaries.clear()
+      this.rewards.changed()
+    })
   }
   // 对账只读，不自动修复现场记录。以最近一条日志为准，不能漏掉未中奖却有日志的情况。
   reconcile() {
@@ -229,6 +272,7 @@ export class Store {
         OR MAX(b.points IS NULL OR b.version<>COALESCE(p.version,0)
           OR b.paid<>COALESCE(p.newStatus,0) OR (b.points=0 AND p.id IS NOT NULL)
           OR (b.paid=1 AND b.paidAt<>p.time)
+          OR (j.state='review' AND j.reason='conflict')
           OR (j.state IS NOT NULL AND j.state<>'manual' AND
             (j.roundId<>r.id OR (j.state='confirmed')<>b.paid OR j.confirmedAt IS NOT b.paidAt
               OR (b.paid AND (p.batch<>j.ref OR p.method NOT IN ('auto','verified'))))))
@@ -241,7 +285,7 @@ export class Store {
       WHERE b.player=? AND r.day=? AND r.stage='done'
       AND b.points>0 AND b.paid=0 ORDER BY r.seq DESC`).all(player,day)
   }
-  history({day='',player,seq,status,before,track,trackDay}) {
+  history({day='',player,seq,status,before,track,trackDay},device) {
     const today=localDay(this.clock())
     if (day==='today') day=today
     requireThat(!before || (Number.isSafeInteger(Number(before)) && Number(before)>0),'分页无效')
@@ -269,7 +313,10 @@ export class Store {
     if (more) rounds.pop()
     const ids = rounds.map(r=>r.id)
     const bets = this.sql(`SELECT b.roundId,b.id,b.player,b.position,b.points,b.paid,b.version,
-      NULLIF(j.state,'manual') delivery FROM bets b LEFT JOIN reward_jobs j ON j.betId=b.id
+      NULLIF(j.state,'manual') delivery,
+      CASE WHEN b.paid THEN (SELECT t.id FROM payouts p JOIN transfers t ON t.batch=p.batch
+        WHERE p.betId=b.id AND p.version=b.version AND t.finished IS NULL) END transfer
+      FROM bets b LEFT JOIN reward_jobs j ON j.betId=b.id
       WHERE b.roundId IN (SELECT value FROM json_each(?)) ${filter} ORDER BY points DESC,player`)
       .all(JSON.stringify(ids),...params)
     const grouped = Map.groupBy(bets,b=>b.roundId)
@@ -279,22 +326,26 @@ export class Store {
     const pending=unpaid?.filter(b=>!b.delivery)
     const held=unpaid?.filter(b=>b.delivery)
     const {mode,version:modeVersion}=this.rewards.control()
-    return {today,days,rounds,more,pending,held,mode,modeVersion}
+    return {today,days,rounds,more,pending,held,mode,modeVersion,unfinished:device?this.unfinished(device):[]}
   }
   // 只用本次请求对应的日志核实超时结果，不能把别台设备的成功当成本次成功。
   receipt(batch) {
     const entries=this.sql(`SELECT b.player,r.day,r.seq,b.points,p.newStatus AS paid,
-      b.version=p.version AS current FROM payouts p JOIN bets b ON b.id=p.betId
+      b.version=p.version AS current,j.state='review' blocked,t.id transfer,t.finished
+      FROM payouts p JOIN bets b ON b.id=p.betId LEFT JOIN reward_jobs j ON j.betId=b.id
+      LEFT JOIN transfers t ON t.batch=p.batch
       JOIN rounds r ON r.id=b.roundId WHERE p.batch=? ORDER BY r.seq DESC`).all(batch)
     if (!entries.length) return null
-    const {player,day,paid}=entries[0]
+    const {player,day,paid,transfer,finished}=entries[0]
+    const blocked=entries.some(e=>e.blocked)
     const {remaining}=this.sql(`SELECT COALESCE(SUM(b.points),0) remaining
       FROM bets b JOIN rounds r ON b.roundId=r.id LEFT JOIN reward_jobs j ON j.betId=b.id
       WHERE b.player=? AND r.day=? AND b.paid=0 AND (j.state IS NULL OR j.state='manual')`).get(player,day)
-    return {player,day,remaining,paid:!!paid,current:entries.every(e=>e.current),
+    return {player,day,remaining,paid:!!paid,transfer,finished,blocked,
+      current:!blocked && finished===null && entries.every(e=>e.current),
       total:entries.reduce((n,e)=>n+e.points,0),entries:entries.map(({seq,points})=>({seq,points}))}
   }
-  payout({entries,paid,confirmed,player,day,today,modeVersion},batch,role='A') {
+  payout({entries,paid,confirmed,player,day,today,modeVersion},batch,role='A',device='local') {
     requireThat(role==='A' || (role==='B' && paid===true),'无权取消派发标记',403)
     requireThat(Array.isArray(entries) && entries.length && entries.every(e=>e &&
       Number.isSafeInteger(e.id) && Number.isSafeInteger(e.version)),'请选择奖励记录')
@@ -306,9 +357,6 @@ export class Store {
       if (today) requireThat(day===localDay(now),'已跨日，请重新选择开奖日期',409)
       const get = this.sql(`SELECT b.*,r.day,j.state FROM bets b JOIN rounds r ON r.id=b.roundId
         LEFT JOIN reward_jobs j ON j.betId=b.id WHERE b.id=? AND r.stage='done'`)
-      const update = this.sql('UPDATE bets SET paid=?,paidAt=?,version=version+1 WHERE id=?')
-      const log = this.sql(`INSERT INTO payouts(betId,time,role,method,oldStatus,newStatus,batch,version)
-        VALUES(?,?,?,?,?,?,?,?)`)
       for (const item of entries) {
         const bet = get.get(item.id)
         requireThat(bet && bet.points>0,'只可标记已中奖记录')
@@ -318,15 +366,24 @@ export class Store {
         player = bet.player
         day ??= bet.day
         requireThat(day===bet.day,'一次只能处理同一开奖日的奖励',409)
-        update.run(Number(paid),paid?now:null,item.id)
-        log.run(item.id,now,role,!paid?'cancel':entries.length===1?'single':'batch',bet.paid,Number(paid),batch,item.version+1)
+        this.mark(item.id,bet.paid,paid,now,role,!paid?'cancel':entries.length===1?'single':'batch',batch)
       }
-      this.summaries.clear()
+      if (paid) this.sql('INSERT INTO transfers(batch,device,marked) VALUES(?,?,?)').run(batch,device,now)
       return this.receipt(batch)
     })
   }
+  // 在调用方的事务内同时更新状态和日志，自动核实和人工操作使用同一版本规则。
+  mark(id,old,paid,time,role,method,batch) {
+    const bet=this.sql('UPDATE bets SET paid=?,paidAt=?,version=version+1 WHERE id=? AND paid=? RETURNING version')
+      .get(Number(paid),paid?time:null,id,old)
+    requireThat(bet,'派发状态已改变，请重新核对',409)
+    this.sql(`INSERT INTO payouts(betId,time,role,method,oldStatus,newStatus,batch,version)
+      VALUES(?,?,?,?,?,?,?,?)`).run(id,time,role,method,old,Number(paid),batch,bet.version)
+    this.summaries.clear()
+  }
   audit(id) {
-    return this.sql(`SELECT time,role,method,oldStatus,newStatus,version FROM payouts
+    return this.sql(`SELECT time,role,method,oldStatus,newStatus,version,substr(device,1,6) device,
+      finished,substr(closedBy,1,6) closedBy FROM payouts LEFT JOIN transfers USING(batch)
       WHERE betId=? ORDER BY version DESC`).all(id)
   }
 }

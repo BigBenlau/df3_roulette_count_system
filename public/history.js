@@ -1,7 +1,7 @@
 import {deliveryPanel} from './delivery.js'
 import {playerNumber} from './rules.js'
 import {historyView,historyResults,roundDetail,logView,batchView,payoutLines,cancelSummary,
-  sum,balanceView,transferView,statsView,renderStats} from './ui.js'
+  sum,balanceView,transferView,unfinishedView,statsView,renderStats,button} from './ui.js'
 
 const $=s=>document.querySelector(s)
 const first=map=>map.values().next().value
@@ -10,12 +10,24 @@ const key='df3-payout'
 // 只在展开时渲染局次，避免逐次勾选时反复创建整天的明细。
 function renderBar(box,html,day,entries) {
   const open=!!box.querySelector('details[open]')
+  const scroll=box.querySelector('.receipt')?.scrollTop||0
   box.innerHTML=html
   const details=box.querySelector('details'), lines=box.querySelector('.receipt')
   details.ontoggle=()=>{
-    if (details.open && !lines.childElementCount) lines.innerHTML=payoutLines(day,entries)
+    if (details.open && !lines.childElementCount) {
+      lines.innerHTML=payoutLines(day,entries)
+      lines.scrollTop=scroll
+    }
   }
   details.open=open
+}
+
+// 仅在找回中断批次时单独核实。正常流程沿用原有的“下一位”。
+function resolveTransfer(batch,{dialog,write,notify}) {
+  if (!batch || batch.blocked) return
+  const info=`<p>玩家 ${batch.player} · ${batch.total} 分 · 设备 ${batch.device}</p>`+
+    payoutLines(batch.day,batch.entries)+'<p>已逐笔核对外部账本，确认全部到账。此操作不会转分。</p>'
+  dialog('核实这批已转分？',info,'已核实到账',()=>write('transfer',{id:batch.id,total:batch.total},()=>notify('已记录转分结果')))
 }
 
 // 同一登录期间保留两个页面各自的条件，切回时以服务端的最新记录校验。
@@ -33,6 +45,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     $('#main').innerHTML=historyView()
     const form=$('#filters')
     for (const name of ['player','status','seq']) form.elements[name].value=filters[name]||''
+    $('#advanced').open=!!(filters.status || filters.seq)
     const number=form.elements.player
     number.onclick=()=>{ if (number.value.length===3) number.select() }
     if (data) dates(data)
@@ -43,7 +56,6 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       // 一旦开始输入新编号就撤下旧结果，不让旧接口响应重新启用派奖。
       if (receipt) clearReceipt()
       dirty=true
-      if (e.target.name==='player') selected.clear()
       showBatch()
       $('#balance').hidden=true
       $('#results').innerHTML='<p>请重新查询。</p>'
@@ -78,7 +90,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     if (next.seq && (!/^\d{1,8}$/.test(next.seq)||Number(next.seq)<1)) return notify('请输入有效局号')
     document.activeElement?.blur()
     // 只在查询新玩家或切换日期时全选，避免改变历史筛选后重新勾上排除项。
-    if (reset || next.player!==filters.player || next.day!==filters.day || (dirty && !selected.size)) {
+    if (reset || (next.player||'')!==(filters.player||'') || next.day!==filters.day) {
       selected.clear()
       autoSelect=!!next.player
     }
@@ -114,13 +126,17 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
   function snapshot() {
     expanded=[...document.querySelectorAll('.history-round[open]')].map(el=>el.dataset.round)
   }
-  function draw() {
+  function draw(previous) {
     const anchor=[...document.querySelectorAll('.history-round')].find(n=>n.getBoundingClientRect().bottom>0)
     const top=anchor?.getBoundingClientRect().top
     if ($('.history-round')) snapshot()
     $('#auto-mode').hidden=data.mode!=='auto'
-    $('#results').innerHTML=historyResults(data,filters)
-    for (const el of document.querySelectorAll('.history-round')) {
+    const status=$('#filters').elements.status
+    $('#advanced small').textContent=[filters.seq && '第 '+filters.seq+' 局',filters.status && status.selectedOptions[0].text]
+      .filter(Boolean).join(' · ') || '仅影响历史明细'
+    const sameRounds=previous && JSON.stringify(previous.rounds)===JSON.stringify(data.rounds) && previous.more===data.more
+    if (!sameRounds) $('#results').innerHTML=historyResults(data,filters)
+    if (!sameRounds) for (const el of document.querySelectorAll('.history-round')) {
       const r=data.rounds.find(r=>r.id===Number(el.dataset.round))
       el.ontoggle=()=>{
         if (el.open && !el.querySelector('.round-detail'))
@@ -131,11 +147,17 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     }
     const box=$('#balance')
     box.hidden=!filters.player
-    if (filters.player) {
-      const scroll=$('.due-list')?.scrollTop||0
+    // 其他设备更新时，仅重画有变化的区域，独立保留自动、手动明细的滚动位置。
+    if (filters.player && (!previous || data.today!==previous.today ||
+      JSON.stringify(previous.pending)!==JSON.stringify(data.pending) || JSON.stringify(previous.held)!==JSON.stringify(data.held))) {
+      const open=$('.held')?.open, focus=document.activeElement?.dataset.id
+      const positions=['.held .due-list','.manual-list'].map(s=>[s,$(s)?.scrollTop||0])
       box.innerHTML=balanceView(filters.player,filters.day==='today'?data.today:filters.day,data.pending,selected,data.held)
-      if ($('.due-list')) $('.due-list').scrollTop=scroll
+      if ($('.held')) $('.held').open=!!open
+      for (const [s,y] of positions) if ($(s)) $(s).scrollTop=y
+      if (focus) $('.reward input[data-id="'+focus+'"]')?.focus({preventScroll:true})
     }
+    showUnfinished()
     showBatch()
     if (anchor && top<100) {
       const replacement=$('[data-round="'+anchor.dataset.round+'"]')
@@ -158,7 +180,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       checking=null
       notify('派发模式已变化，请核对后再操作')
     }
-    const previous=data?.pending
+    const previous=$('#results .loading')?null:data
     dates(next)
     data=next
     awards.clear()
@@ -172,7 +194,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       const removed=[...selected.values()].filter(stale)
       for (const b of removed) selected.delete(b.id)
       if (removed.length) notify('第 '+removed[0].seq+' 局等奖励已更新，请重新核对')
-      else if (filters.player && previous && !requestId && data.pending.length>previous.length)
+      else if (filters.player && previous?.pending && !requestId && data.pending.length>previous.pending.length)
         notify('新增待派奖励，请核对后勾选')
       if (autoSelect) selectAll()
       autoSelect=false
@@ -181,7 +203,17 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       closeDialog()
       notify('奖励已变更，请重新核对')
     }
-    draw()
+    draw(previous)
+  }
+  function showUnfinished() {
+    const box=$('#unfinished')
+    const items=data?.unfinished.filter(t=>!receipt?.current || t.id!==receipt.transfer) || []
+    const html=unfinishedView(items)
+    if (box._html===html) return
+    const open=box.firstChild?.open
+    box._html=html
+    box.innerHTML=html
+    if (open && box.firstChild) box.firstChild.open=true
   }
   function selectAll() {
     for (const b of data.pending) selected.set(b.id,b)
@@ -226,7 +258,11 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     showBatch()
   }
   function showReceipt(value) {
-    if (receipt && receipt.current===value.current && receipt.remaining===value.remaining) return
+    if (value.finished!==null && !value.blocked) {
+      clearReceipt()
+      return notify('该批已核实转分，请勿重复操作')
+    }
+    if (receipt && receipt.current===value.current && receipt.blocked===value.blocked && receipt.remaining===value.remaining) return
     const box=$('#transfer')
     const initial=!receipt
     receipt=value
@@ -234,7 +270,8 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     box.classList.toggle('changed',!value.current)
     renderBar(box,transferView(value,recovered),value.day,value.entries)
     // 原确认按钮的位置会变成“下一位”，防止连点把转分金额直接带走。
-    if (initial && !recovered) {
+    showUnfinished()
+    if (initial && !recovered && value.current) {
       const next=box.querySelector('[data-act=next-player]')
       next.disabled=true
       setTimeout(()=>{ next.disabled=false },450)
@@ -248,6 +285,7 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
     $('#transfer').hidden=true
     $('#transfer').classList.remove('changed')
     $('#transfer').replaceChildren()
+    showUnfinished()
     document.body.classList.remove('has-batch')
   }
   async function recover() {
@@ -280,6 +318,14 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       else {clearReceipt();notify('已取消派发标记')}
     })
   }
+  function nextPlayer() {
+    clearReceipt()
+    $('#filters').reset()
+    $('#advanced').open=false
+    search(true)
+    window.scrollTo(0,0)
+    $('#filters').elements.player.focus()
+  }
   async function action(name,id) {
     if (requestId && !receipt) return
     if (dirty && name!=='reset') return
@@ -298,14 +344,20 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
       case 'dismiss-result': return clearReceipt()
       case 'older': query(1);break
       case 'newer': query(-1);break
-      case 'reset': case 'next-player':
+      case 'reset':
         $('#filters').reset()
         search(true)
-        if (name==='next-player') {
-          window.scrollTo(0,0)
-          $('#filters').elements.player.focus()
-        }
         break
+      case 'finish': return resolveTransfer(data?.unfinished.find(t=>t.id===id),{dialog,write,notify})
+      case 'next-player': {
+        if (!receipt?.current || !canWrite('transfer')) return
+        const {transfer,total}=receipt
+        // 若完成请求中断，先查原批次，不能再次给出无提示的转分指令。
+        recovered=true
+        receipt=null
+        waiting()
+        return write('transfer',{id:transfer,total},nextPlayer)
+      }
       case 'audit': {
         const {value}=await api('audit/'+id)
         if (bet && $('#results') && awards.get(id)===bet) dialog('派发操作记录',logView(bet,value))
@@ -316,11 +368,11 @@ export function historyPage({admin,api,refresh,write,canWrite,dialog,closeDialog
 }
 
 export function statsPage(helpers) {
-  const {api,refresh,notify}=helpers
+  const {api,refresh,notify,dialog}=helpers
   const delivery=deliveryPanel(helpers)
-  let range={start:'today'}
+  let range={start:'today'}, sessions=[]
   function mount() {
-    $('#main').innerHTML=statsView()+'<section class="panel" id="delivery"></section>'
+    $('#main').innerHTML='<section class="panel" id="delivery"></section>'+statsView()
     const form=$('#range')
     const {period,start,end}=form.elements
     period.value=range.end?'custom':range.start?'today':'all'
@@ -347,14 +399,31 @@ export function statsPage(helpers) {
     const {start,end}=$('#range').elements
     if (!start.value) start.value=data.today
     if (!end.value) end.value=data.today
-    $('#checked').textContent=''
+    if ($('#checked').dataset.revision!==String(data.rewards.revision)) $('#checked').textContent=''
+    $('#checked').dataset.revision=data.rewards.revision
   }
   async function action(name,id) {
+    if (name==='finish') return resolveTransfer(delivery.batch(id),helpers)
+    if (name==='sessions') {
+      const {value}=await api('sessions')
+      sessions=value
+      if ($('#stats')) dialog('登录设备',`<div class="records">${value.map(s=>`<div class="row">
+        <div>${s.role==='A'?'主控':'查询与派奖'} · ${s.device}<br><small>最近活动 ${new Date(s.active+28800000).toISOString().slice(11,19)}</small></div>
+        ${s.self?'本机':button('revoke','退出登录','link danger',`data-id="${s.id}"`)}</div>`).join('')}</div>`)
+      return
+    }
+    if (name==='revoke') {
+      const other=sessions.find(s=>s.id===id && !s.self)
+      if (!other) return
+      dialog('让设备 '+other.device+' 退出登录？','<p>该会话将立即失效，未完成批次继续保留。</p>','确认退出',
+        ()=>helpers.write('sessions',{id},()=>notify('已退出该设备')),true)
+      return
+    }
     if (name!=='check') return delivery.action(name,id)
     const el=$('#checked')
     el.textContent='正在核对…'
     const {value}=await api('check')
-    el.textContent=value.length?'发现 '+value.length+' 局异常，首笔 '+value[0].day+' 第 '+value[0].seq+' 局':'全部记录核对一致'
+    el.textContent=value.length?'发现 '+value.length+' 局异常，首笔 '+value[0].day+' 第 '+value[0].seq+' 局':'本站记录核对一致'
   }
   return {mount,path:()=>'stats?'+new URLSearchParams({...range,jobs:delivery.page()}),update,action}
 }

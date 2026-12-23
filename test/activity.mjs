@@ -53,7 +53,11 @@ try {
     assert.equal(list.rounds[0].bets[0].player,'007')
   }
   const entries=db.history({player:'007',day:'today'}).pending
-  assert.equal(db.payout({entries,paid:true},'bulk','B').total,18000)
+  const batch=db.payout({entries,paid:true},'bulk','B','desk')
+  assert.equal(batch.total,18000)
+  assert.equal(db.stats().transferring,18000)
+  db.finishTransfer({id:batch.transfer,total:18000},'desk','B')
+  assert.equal(db.stats().transferring,0)
   assert.equal(db.stats().issued,18000)
   assert.deepEqual(db.reconcile(),[])
   const p95=times=>times.sort((a,b)=>a-b)[Math.ceil(times.length*0.95)-1].toFixed(2)

@@ -8,7 +8,7 @@ const app = $('#app')
 const modal = $('#modal')
 const toast = $('#toast')
 const channel = 'BroadcastChannel' in window ? new BroadcastChannel('df3-session') : null
-let role, page, current, views, last, editing, outcome, entryBoard
+let role, device, page, current, views, last, editing, outcome, entryBoard
 let tag='', busy=false, pending=null, offline=false, timer
 let accept=null, pressedInDialog=false
 let socket, retry, expiry, lastSync=0, lostAt=0, until=0, queued=false, uncertain=null
@@ -79,6 +79,7 @@ function resetPage() {
   window.scrollTo(0,0)
 }
 function login(message='') {
+  alertRead=null
   role=page=views=uncertain=null
   offline=false
   queued=false
@@ -109,6 +110,7 @@ function login(message='') {
 }
 function startSession(session) {
   role=session.role
+  device=session.device
   until=session.until
   const helpers={admin:role==='A',api,refresh,write,canWrite,dialog,closeDialog,notify}
   views={history:historyPage(helpers),stats:statsPage(helpers)}
@@ -128,6 +130,30 @@ function enter(view) {
   views[page]?.mount()
   checkExpiry()
   if (role) refresh(true)
+  watchAlerts()
+}
+
+// 主控在任一页都可看到异常。独立读取，不重置正在登记的画布或对话框。
+function displayAlerts({mode,alerts}) {
+  const el=$('#alarm')
+  if (!el) return
+  if (mode) $('#mode').textContent=mode==='auto'?' · 自动':' · 手动'
+  const text=alerts.length?'⚠ '+alerts[0]+(alerts.length>1?' 等 '+alerts.length+' 项':''):''
+  if (el.querySelector('span').textContent!==text) el.querySelector('span').textContent=text
+  el.hidden=!text
+}
+let alertRead
+async function watchAlerts() {
+  if (role!=='A' || document.hidden || page==='stats') return
+  const read=alertRead=api('alerts')
+  try {
+    const {value}=await read
+    if (read===alertRead && page!=='stats') displayAlerts(value)
+  } catch (err) {
+    if (read!==alertRead || role!=='A' || page==='stats') return
+    if (err.status===401) return failed(err)
+    displayAlerts({alerts:['派发状态暂时无法获取']})
+  } finally { if (alertRead===read) alertRead=null }
 }
 function checkExpiry() {
   clearTimeout(expiry)
@@ -179,7 +205,9 @@ function connect() {
   const ws=socket
   ws.onopen=()=>{if(socket===ws) invalidate()}
   ws.onmessage=({data})=>{
-    if (socket===ws && (data==='day' || data==='draw' || (page==='current'?data==='round':data==='payout'))) invalidate()
+    if (socket!==ws) return
+    if (data==='payout' || data==='draw') watchAlerts()
+    if (data==='day' || data==='draw' || (page==='current'?data==='round':data==='payout')) invalidate()
   }
   ws.onclose=e=>{
     if (socket!==ws || !role) return
@@ -237,7 +265,10 @@ async function refresh(force=false) {
       }
       current=res.value
       drawCurrent()
-    } else views[page].update(res.value)
+    } else {
+      if (page==='stats') displayAlerts(res.value.rewards)
+      views[page].update(res.value)
+    }
   } catch (err) {
     if (request===pending) failed(err)
   } finally {
@@ -247,7 +278,7 @@ async function refresh(force=false) {
 }
 function canWrite(path='round') {
   if (offline) notify('请等待网络恢复并核对记录')
-  return !offline && !busy && !!role && (role==='A' || path==='payout')
+  return !offline && !busy && !!role && (role==='A' || path==='payout' || path==='transfer')
 }
 async function write(path,data,success) {
   if (!canWrite(path)) return
@@ -276,7 +307,7 @@ async function write(path,data,success) {
     if (role && !offline && $('#sync').textContent==='保存中') $('#sync').textContent='已同步'
     busy=app.inert=false
     app.removeAttribute('aria-busy')
-    if (role && path==='payout') queued=true
+    if (role && (path==='payout' || path==='transfer')) queued=true
     drain()
   }
 }
@@ -448,7 +479,14 @@ document.addEventListener('click',async e=>{
     }
     case 'connection':
       dialog('同步与登录',`<p>${$('#sync').textContent} · 上次同步 ${lastSync?time(lastSync):'暂无'}</p>
-        <p>登录到期时间 ${time(until)}（UTC+8）</p>${offline?'<p>已断线 '+Math.floor((Date.now()-lostAt)/1000)+' 秒，请暂停操作。</p>':''}`)
+        <p>设备 ${device} · 登录到期时间 ${time(until)}（UTC+8）</p>${offline?'<p>已断线 '+Math.floor((Date.now()-lostAt)/1000)+' 秒，请暂停操作。</p>':''}`)
+      break
+    case 'alarm':
+      if (role==='A') {
+        if (page!=='stats') enter('stats')
+        else refresh(true)
+        window.scrollTo(0,0)
+      }
       break
     case 'current': case 'history': case 'stats': if (page!==action) enter(action); break
     case 'start': case 'resume': case 'lock': operate(action); break
@@ -491,14 +529,21 @@ async function init() {
 }
 if (channel) channel.onmessage=()=>init()
 window.addEventListener('pageshow',e=>{ if (e.persisted) init() })
-document.addEventListener('visibilitychange',()=>{ if (!document.hidden && role) {checkExpiry();invalidate()} })
+document.addEventListener('visibilitychange',()=>{ if (!document.hidden && role) {checkExpiry();invalidate();watchAlerts()} })
 window.addEventListener('offline',()=>network(true))
 window.addEventListener('online',invalidate)
+// 即使没有新消息，轮询中断、长时间未确认也须在下一次检查时出现。
+setInterval(()=>{
+  if (role!=='A' || document.hidden) return
+  if (page==='stats') refresh()
+  else if (!alertRead && !offline) watchAlerts()
+},5000)
 // 保持低频兜底，以便检测静默断线和没有开奖通知的午夜换日。
 setInterval(()=>{
   if (!role || document.hidden) return
   const now=Date.now()
   const midnight=Math.floor((lastSync+28800000)/86400000)!==Math.floor((now+28800000)/86400000)
-  if (offline || socket?.readyState!==1 || midnight || now-lastSync>30000) refresh()
+  const receipt=page==='history' && views.history.hasRequest()
+  if (offline || socket?.readyState!==1 || midnight || now-lastSync>(receipt?5000:30000)) refresh()
 },2000)
 init()

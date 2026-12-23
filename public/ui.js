@@ -38,10 +38,11 @@ export function shell(role,page) {
       <button data-act="stats" aria-current="${page==='stats'}">${icon('chart')}数据统计</button>
     </nav>`:''}
     <div class="account"><button class="online" data-act="connection" aria-label="查看同步和登录状态" id="sync">同步中</button>
-      <span class="role">${permission(role)}</span>
+      <span class="role">${permission(role)}${admin?'<span id="mode"></span>':''}</span>
       <button data-act="logout" class="icon-btn" title="退出登录" aria-label="退出登录">${icon('logout')}</button>
     </div></div></header>
     <div id="network" role="alert" hidden></div>
+    ${admin?'<div id="alarm" role="alert" hidden><button data-act="alarm"><span></span><b>查看 ›</b></button></div>':''}
     <div id="expiry" role="status" hidden></div>
     <main id="main" class="workspace ${admin?'admin':'reader'}"><div class="loading">正在同步…</div></main>`
 }
@@ -147,12 +148,17 @@ export function historyView() {
       <select name="day" aria-label="开奖日期"><option value="today">今天</option></select>
       <input name="player" inputmode="numeric" enterkeyhint="search" autocomplete="off" maxlength="3" placeholder="玩家编号" aria-label="玩家编号">
       <button type="submit" class="btn primary">查询</button>
-      <select name="status" aria-label="开奖与派发状态"><option value="">全部状态</option><option value="won">仅中奖</option>
-        <option value="no-win">无人中奖</option><option value="unpaid">未派发</option><option value="paid">已派发</option></select>
-      <input name="seq" inputmode="numeric" autocomplete="off" placeholder="局号" aria-label="局号">
-      <button type="button" class="btn soft" data-act="reset">重置</button>
+      <details id="advanced"><summary>筛选历史 <small>仅影响历史明细</small>${icon('down',16)}</summary>
+        <div class="line">
+          <select name="status" aria-label="开奖与派发状态"><option value="">全部状态</option><option value="won">仅中奖</option>
+            <option value="no-win">无人中奖</option><option value="unpaid">未派发</option><option value="paid">已标记</option></select>
+          <input name="seq" inputmode="numeric" autocomplete="off" placeholder="局号" aria-label="局号">
+          <button type="submit" class="btn soft">筛选</button>
+          <button type="button" class="link" data-act="reset">重置</button>
+        </div></details>
     </form>
   </section>
+  <div id="unfinished"></div>
   <div id="balance" hidden></div>
   <div id="results"><div class="loading">正在查询…</div></div>
   <div id="batch" class="payout-bar" hidden></div>
@@ -165,13 +171,13 @@ export function balanceView(player,day,list,selected,held=[]) {
   return `<div class="balance panel">
     <div class="row"><b>玩家 ${id(player)} · 全部待派</b><small>${date(day)}</small></div>
     <div class="row amounts"><strong id="due">${sum(list)+sum(held)}<small> 分</small></strong>
-      <span>本次选中 <b id="subtotal">${sum([...selected.values()])} 分</b></span></div>
-    ${held.length?`<details class="held"><summary>自动处理 ${sum(held)} 分 · 暂不可手动转分</summary>
+      <span>本次手动 <b id="subtotal">${sum([...selected.values()])} 分</b></span></div>
+    ${held.length?`<details class="held"><summary>自动处理 ${sum(held)} 分 · 暂不可手动转分 ${icon('down',16)}</summary>
       <div class="due-list">${held.map(b=>`<div class="row">第 ${b.seq} 局 <span>${deliveryName[b.delivery]}</span> ${pts(b.points)}</div>`).join('')}</div>
       </details><p>可手动派发 ${sum(list)} 分</p>`:''}
     ${list.length?`<div class="row"><b>待派明细 · ${list.length} 笔</b>
       <div class="line">${button('clear','清空','link')}${button('all','全选','link')}</div></div>
-      <div class="due-list">${list.map(b=>`<label class="line reward">
+      <div class="due-list manual-list">${list.map(b=>`<label class="line reward">
       <input type="checkbox" data-id="${b.id}" ${selected.has(b.id)?'checked':''}>
       第 ${b.seq} 局 ${pts(b.points)}</label>`).join('')}</div>`:held.length?'':'<p>该玩家在所选日期没有待派奖励。</p>'}
     </div><div class="row list-title"><b>历史明细</b><small>每页最多 10 局</small></div>`
@@ -190,8 +196,8 @@ export function batchView(entries,player) {
     ${player?'':button('clear','清空','link')}
     ${button('batch','确认派发 '+sum(entries)+' 分')}`
 }
-export function transferView({player,entries,total,current,remaining},recovered=false) {
-  const label=current?icon('check',16)+'已标记':'标记已变更'
+export function transferView({player,entries,total,current,remaining,blocked},recovered=false) {
+  const label=blocked?'入账冲突':current?icon('check',16)+'待转分':'标记已变更'
   return `<div class="row transfer-meta">
       ${breakdown(label+' '+entries.length+' 笔')}
       <small>剩余可手动派发 ${remaining} 分</small>
@@ -199,9 +205,21 @@ export function transferView({player,entries,total,current,remaining},recovered=
     </div>
     <div class="row transfer-line"><b>玩家 ${id(player)}</b>
       ${current?`<span>本次应转 <strong>${total}</strong> 分</span>`:'<b>请暂停转分</b>'}
-      ${button('next-player','下一位 '+icon('arrow',16),'soft')}
+      ${current?button('next-player','已转分，下一位','soft'):''}
     </div>
-    ${!current?'<p>请核对派发记录和外部工具，勿重复转分。</p>':recovered?'<p>已找回记录，请先核对外部工具，勿重复转分。</p>':''}`
+    ${!current?'<p>请联系主控核对外部账本，勿重复转分。</p>':recovered?'<p>已找回记录，请先核对外部工具，勿重复转分。</p>':''}`
+}
+
+export function unfinishedView(list,admin=false) {
+  if (!list.length) return ''
+  return `<details class="unfinished"><summary>${admin?'全部设备':'本机'}待核实转分 · ${list.length} 批 ${icon('down',16)}</summary>
+    <p>先核对外部账本，勿重复转分。若尚未到账，请联系主控核实。</p>
+    <div class="records">${list.map(t=>`<div>
+      <div class="row"><b>玩家 ${id(t.player)} · ${t.total} 分</b>
+      ${t.blocked?tag('冲突，暂停转分','amber'):button('finish','核实已转分','soft',`data-id="${t.id}"`)}</div>
+      <small>设备 ${t.device} · ${timeText(t.marked,true)} 标记</small>
+      <details data-batch="${t.id}"><summary>${t.day} · ${t.entries.length} 笔明细 ${icon('down',16)}</summary>${payoutLines(t.day,t.entries)}</details>
+    </div>`).join('')}</div></details>`
 }
 
 export function statsView() {
@@ -214,10 +232,12 @@ export function statsView() {
     </form>
     <div id="metrics" aria-live="polite">正在统计…</div>
     <p>按 UTC+8 开奖日期统计，包含首尾两天及无人中奖的局次。独立玩家按整个区间去重。</p>
-    <div class="row check-line">${button('check','核对全部记录','soft')}<small id="checked" role="status"></small></div></section>`
+    <div class="row check-line">${button('check','核对本站记录','soft')}<small id="checked" role="status"></small></div>
+    ${button('sessions','管理登录设备','link')}</section>`
 }
 export function renderStats({today,stats},period) {
-  const metrics={rounds:'已开奖局数',entries:'参与人次',players:'独立玩家',wins:'中奖人次',points:'应发积分',issued:'已标记派发积分',unpaid:'待派积分',waiting:'待派人数'}
+  const metrics={rounds:'已开奖局数',entries:'参与人次',players:'独立玩家',wins:'中奖人次',points:'应发积分',settled:'已结积分',unpaid:'待派积分',waiting:'待派人数',transferring:'已标记待转积分',disputed:'已标记冲突积分'}
+  stats={...stats,settled:stats.issued-stats.transferring-stats.disputed}
   const title=period.start==='today'?today:period.start?period.start+' 至 '+period.end:'全部日期'
   return `<b>${title}</b><div class="metrics">${Object.entries(metrics).map(([key,name])=>`<div><small>${name}</small><b>${stats[key]}</b></div>`).join('')}</div>`
 }
@@ -230,7 +250,7 @@ function historyBet(b,admin,selection) {
       ${paid?icon('check',20):b.delivery?icon('history',16):`<input type="checkbox" aria-label="选择玩家 ${b.player} 的 ${b.points} 分奖励" ${attr} ${checked?'checked':''}>`}
       ${id(b.player)}<span class="pos">${describe(b.position)}</span>${pts(b.points)}
     </label>
-    <div class="status">${b.points ? tag(deliveryName[b.delivery] || (paid?'已派发':'未派发'),paid?'ok':'amber'):tag('未命中')}
+    <div class="status">${b.points ? tag(deliveryName[b.delivery] || (b.transfer?'待转分':paid?'已派发':'未派发'),paid && !b.transfer && b.delivery!=='review'?'ok':'amber'):tag('未命中')}
     ${b.version?`<button data-act="audit" ${attr} class="icon-btn" aria-label="查看派发记录" title="查看派发记录">${icon('history',16)}</button>`:''}</div>
     ${paid && !b.delivery && admin?button('cancel-paid','取消标记','link danger',attr):''}
   </div>`
@@ -248,7 +268,8 @@ export function historyResults(data,filters) {
   return data.rounds.map(r=>{
     const wins=r.bets.filter(b=>b.points)
     const unpaid=wins.filter(b=>!b.paid).length
-    const state=unpaid?tag('待派 '+unpaid+' 人','amber'):wins.length?tag(filtered?'已派发':'已全部派发','ok'):tag(filtered?'未命中':'无人中奖')
+    const state=wins.some(b=>b.delivery==='review')?tag('待核对','amber'):unpaid?tag('待派 '+unpaid+' 人','amber')
+      :wins.some(b=>b.transfer)?tag('待转分','amber'):wins.length?tag(filtered?'已派发':'已全部派发','ok'):tag(filtered?'未命中':'无人中奖')
     const time=(filters.day?'':date(r.day).slice(5)+' ')+timeText(r.finished).slice(0,5)
     return `<details class="panel history-round" data-round="${r.id}">
       <summary class="round-title">${ball(r.outcome)}
@@ -275,5 +296,6 @@ export function logView(b,logs) {
   const type={single:'逐笔标记',batch:'批量标记',cancel:'取消标记',auto:'自动入账确认',verified:'核实已到账'}
   return `<p>${b.day} · 第 ${b.seq} 局 · 玩家 ${b.player} · ${b.points} 分</p>
     <div class="records">${logs.map(l=>`<div><small>${timeText(l.time,true)} UTC+8</small><br>
-    ${permission(l.role)} · ${type[l.method]} · ${l.oldStatus?'已派发':'未派发'} → ${l.newStatus?'已派发':'未派发'}</div>`).join('')}</div>`
+    ${permission(l.role)} · ${type[l.method]}${l.device?' · 设备 '+l.device:''} · ${l.oldStatus?'已标记':'未派发'} → ${l.newStatus?'已标记':'未派发'}
+    ${l.finished?`<br><small>${timeText(l.finished,true)} · 设备 ${l.closedBy} 核实批次</small>`:''}</div>`).join('')}</div>`
 }

@@ -50,9 +50,10 @@ export function createApp({codeA,codeB,filename,rewardsKey='',secure=true,trustP
   const serviceKey=rewardsKey && digest(rewardsKey)
   const store = new Store(filename,clock)
   const sessions = new Map()
+  let nextSession=0
   const attempts = new Map()
   const lifetime = 12*3600
-  const cookie = (token,ttl) => `df3_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${ttl}${secure?'; Secure':''}`
+  const cookie = (token,ttl,name='df3_session') => `${name}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${ttl}${secure?'; Secure':''}`
   // 只推送变动类型。实际数据仍由已鉴权的 HTTP 接口按当前筛选条件返回。
   const sockets=new WebSocketServer({noServer:true,maxPayload:128})
   function notify(topic) {
@@ -138,9 +139,12 @@ export function createApp({codeA,codeB,filename,rewardsKey='',secure=true,trustP
         const key = randomBytes(32).toString('hex')
         const role = a?'A':'B'
         const until=now+lifetime*1000
-        sessions.set(key,{role,until})
-        res.setHeader('Set-Cookie',cookie(key,lifetime))
-        return send(res,200,{role,until})
+        // 设备凭据只用于同一浏览器、同一权限重新登录后找回未完成批次，不能代替登录。
+        const deviceKey=req.headers.cookie?.match(/(?:^|;\s*)df3_device=([a-f0-9]{64})(?:;|$)/)?.[1] || randomBytes(32).toString('hex')
+        const device=digest(role+deviceKey).toString('hex')
+        sessions.set(key,{role,until,device,id:++nextSession,active:now})
+        res.setHeader('Set-Cookie',[cookie(key,lifetime),cookie(deviceKey,7*86400,'df3_device')])
+        return send(res,200,{role,until,device:device.slice(0,6)})
       }
       if (post && path==='/api/logout') {
         revoke(token)
@@ -149,8 +153,9 @@ export function createApp({codeA,codeB,filename,rewardsKey='',secure=true,trustP
       }
       const session = sessions.get(token)
       if (!session || session.until<=now) throw new Problem('请重新登录',401)
-      const {role} = session
-      if (get && path==='/api/session') return send(res,200,{role,until:session.until})
+      const {role,device} = session
+      session.active=now
+      if (get && path==='/api/session') return send(res,200,{role,until:session.until,device:device.slice(0,6)})
       const sync = (version,read) => {
         const etag = '"' + version + '"'
         res.setHeader('ETag',etag)
@@ -158,33 +163,56 @@ export function createApp({codeA,codeB,filename,rewardsKey='',secure=true,trustP
         send(res,200,read())
       }
       const params=Object.fromEntries(url.searchParams)
-      const queryTag=()=>store.historyTag()+'-'+digest(url.search).toString('hex').slice(0,16)
-      if (get && path==='/api/history') return sync('h'+queryTag(),()=>store.history(params))
+      const queryTag=()=>store.historyTag()+'-'+digest(device+url.search).toString('hex').slice(0,16)
+      if (get && path==='/api/history') return sync('h'+queryTag(),()=>store.history(params,device))
       if (get && /^\/api\/audit\/\d+$/.test(path)) return send(res,200,store.audit(Number(path.split('/').pop())))
-      // 请求标识仅用于本站断线核对，按登录会话隔离。角色始终来自服务端会话。
+      if (post && path==='/api/transfer') {
+        store.finishTransfer(data,device,role)
+        notify('payout')
+        return send(res,200,{})
+      }
+      // 只接受本机同权限的请求标识，不能将其他设备的成功当作本次成功。
       if (path==='/api/payout' && (post || get)) {
         if (post && role!=='A' && data.paid!==true) throw new Problem('无权取消派发标记',403)
         const id=post?data.requestId:params.requestId
         if (typeof id!=='string' || !/^[0-9a-f]{32}$/.test(id)) throw new Problem('请求标识无效')
-        const batch=digest(token+id).toString('hex')
+        const batch=digest(device+id).toString('hex')
         const prior=store.receipt(batch)
         if (get) return send(res,200,prior)
         if (prior) throw new Problem('请求已处理，请核对记录',409)
         if (!/^\d{3}$/.test(data.player) || typeof data.day!=='string' || typeof data.today!=='boolean')
           throw new Problem('请核对玩家及开奖日期')
-        const result=store.payout({modeVersion:0,...data},batch,role)
+        const result=store.payout({modeVersion:0,...data},batch,role,device)
         notify('payout')
         return send(res,200,result)
       }
       if (role!=='A') throw new Problem('当前权限无法执行此操作',403)
+      if (get && path==='/api/alerts') {
+        const {mode,alerts}=store.rewards.monitor(!!serviceKey)
+        return send(res,200,{mode,alerts})
+      }
+      if (path==='/api/sessions' && (get || post)) {
+        if (post) {
+          const other=[...sessions].find(([,s])=>s.id===data.id && s!==session)
+          if (!other) throw new Problem('登录状态已变化',409)
+          revoke(other[0])
+        }
+        return send(res,200,[...sessions.values()].filter(s=>s.until>now).map(s=>({
+          id:s.id,device:s.device.slice(0,6),role:s.role,active:s.active,self:s===session
+        })))
+      }
       if (post && path==='/api/rewards') {
         store.rewards.manage(data,!!serviceKey)
         notify('payout')
         return send(res,200,{})
       }
-      if (get && path==='/api/stats') return sync(['s',queryTag(),store.rewards.lastPoll,store.rewards.online,!!serviceKey].join('-'),()=>({
-        today:localDay(clock()),stats:store.stats(params),rewards:store.rewards.status(!!serviceKey,Number(params.jobs||1))
-      }))
+      if (get && path==='/api/stats') {
+        const health=store.rewards.monitor(!!serviceKey)
+        const key=digest(JSON.stringify(health)).toString('hex').slice(0,16)
+        return sync('s'+queryTag()+'-'+key,()=>({
+          today:localDay(clock()),stats:store.stats(params),rewards:store.rewards.status(!!serviceKey,Number(params.jobs||1),health)
+        }))
+      }
       if (get && path==='/api/check') return send(res,200,store.reconcile())
       if (get && path==='/api/current') return sync('r'+store.currentTag(),()=>store.current())
       if (post && path==='/api/round') {

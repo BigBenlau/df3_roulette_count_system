@@ -31,7 +31,8 @@ export function initializeRewards(db) {
       id INTEGER PRIMARY KEY, time INTEGER NOT NULL, role TEXT NOT NULL,
       action TEXT NOT NULL, round TEXT, player TEXT, points INTEGER
     ) STRICT;
-    PRAGMA user_version=3;
+    CREATE INDEX IF NOT EXISTS confirmed_time ON reward_jobs(confirmedAt) WHERE confirmedAt IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS pending_jobs ON reward_jobs(state,firstAt) WHERE state IN ('queued','sent','review');
   `)
 }
 
@@ -101,14 +102,10 @@ export class Rewards {
     this.sql(`UPDATE reward_jobs SET state='confirmed',confirmedAt=?,dueAt=NULL,version=version+1
       WHERE id=?`).run(now,job.id)
     if (job.betId===null) return
-    const bet=this.sql(`UPDATE bets SET paid=1,paidAt=?,version=version+1
-      WHERE id=? AND paid=0 RETURNING version`).get(now,job.betId)
-    if (!bet) throw new Problem('派发状态已改变，请重新核对',409)
-    this.sql(`INSERT INTO payouts(betId,time,role,method,oldStatus,newStatus,batch,version)
-      VALUES(?,?,?,?,0,1,?,?)`).run(job.betId,now,role,role==='system'?'auto':'verified',job.ref,bet.version)
-    this.store.summaries.clear()
+    this.store.mark(job.betId,role==='system'?0:job.paid,true,now,role,role==='system'?'auto':'verified',job.ref)
   }
   hold(job,reason,amount=null) {
+    if (job.paid) this.store.summaries.clear()
     this.sql(`UPDATE reward_jobs SET state='review',reason=?,reported=?,dueAt=NULL,version=version+1
       WHERE id=?`).run(reason,amount,job.id)
   }
@@ -134,9 +131,8 @@ export class Rewards {
         (amount!==job.points || job.state==='review'))) {
         conflicts.push(player)
         this.event('system','conflict',round,player,amount)
-        // 已解锁但还未手动派发时，迟到的入账证据必须重新阻止转分。
-        if (job?.state==='sent' || job?.state==='review' ||
-          (job?.state==='manual' && !job.paid && amount!==undefined)) this.hold(job,'conflict',amount)
+        // 即使已经人工标记或转分，迟到的入账证据也必须冻结收据并通知主控。
+        if (['sent','review','manual'].includes(job?.state)) this.hold(job,'conflict',amount)
       } else if (job.state==='sent') valid.push(job)
     }
     if (conflicts.length) return {error:'report_conflict',players:conflicts}
@@ -162,18 +158,47 @@ export class Rewards {
     if (result.status===200) this.lastPoll=now
     return result
   }
-  status(configured,page=1) {
+  // 轮询、实际确认、空局回执分别监控。按服务端时间判断，静默断线也能报警。
+  monitor(configured) {
+    const now=this.store.clock()
+    const control=this.control()
+    const counts=this.sql(`SELECT COUNT(betId) total,
+      COUNT(betId) FILTER (WHERE state='queued') queued,
+      COUNT(betId) FILTER (WHERE state='review') review,
+      COUNT(betId) FILTER (WHERE state='review' AND reason='conflict') conflicts,
+      COUNT(betId) FILTER (WHERE attempts>1) retried,
+      COUNT(*) FILTER (WHERE betId IS NULL) empty,
+      COUNT(*) FILTER (WHERE betId IS NULL AND attempts>1) emptyRetried,
+      COUNT(*) FILTER (WHERE state<>'review' AND COALESCE(firstAt,dueAt)<=?) overdue,
+      MIN(COALESCE(firstAt,dueAt)) oldest
+      FROM reward_jobs WHERE state IN ('queued','sent','review')`).get(now-60000)
+    const {lastConfirm}=this.sql(`SELECT MAX(confirmedAt) lastConfirm FROM reward_jobs WHERE confirmedAt IS NOT NULL`).get()
+    const {stale}=this.sql(`SELECT COUNT(*) stale FROM transfers t WHERE finished IS NULL AND marked<=?
+      AND EXISTS(SELECT 1 FROM payouts p JOIN bets b ON b.id=p.betId AND b.version=p.version
+        WHERE p.batch=t.batch AND b.paid=1)`).get(now-120000)
+    const alerts=[]
+    if (counts.review) alerts.push(`${counts.conflicts?'入账冲突':'暂停转分'} · ${counts.review} 笔待核对`)
+    if (control.mode==='auto') {
+      if (!configured) alerts.push('自动派发缺少密钥')
+      else if (!this.online) alerts.push('自动派发未收到近期轮询')
+      if (counts.overdue) alerts.push(`${counts.overdue} 项超过 1 分钟未确认`)
+    } else if (counts.total>counts.queued+counts.review) alerts.push('已暂停在途奖励，请核对')
+    if (stale) alerts.push(`${stale} 批手动转分待核实`)
+    const recent=this.sql('SELECT action,time FROM reward_events ORDER BY id DESC LIMIT 1').get()
+    if (!counts.review && recent?.time>now-60000 && ['unknown_round','conflict'].includes(recent.action))
+      alerts.push('收到异常上报，请核对记录')
+    return {...control,configured,lastPoll:this.lastPoll,online:this.online,lastConfirm,counts,alerts}
+  }
+  status(configured,page=1,health=this.monitor(configured)) {
     if (!Number.isSafeInteger(page) || page<1) throw new Problem('待核对页码无效')
-    const counts=this.sql(`SELECT COUNT(*) total,COALESCE(SUM(state='queued'),0) queued,
-      COALESCE(SUM(state='review'),0) review,COALESCE(SUM(attempts>1),0) retried,
-      MIN(firstAt) oldest FROM reward_jobs WHERE state IN ('queued','sent','review') AND betId IS NOT NULL`).get()
+    const {counts}=health
     const pages=Math.max(1,Math.ceil((counts.total-counts.queued)/20))
     page=Math.min(page,pages)
-    const jobs=this.sql(`SELECT j.id,j.version,j.state,j.reason,j.reported,j.ref,j.attempts,j.lastAt,j.dueAt,b.points,b.player
+    const jobs=this.sql(`SELECT j.id,j.version,j.state,j.reason,j.reported,j.ref,j.attempts,j.lastAt,j.dueAt,b.points,b.player,b.paid
       FROM reward_jobs j JOIN bets b ON b.id=j.betId
       WHERE j.state IN ('sent','review') ORDER BY j.state,j.firstAt,j.id LIMIT 20 OFFSET ?`).all((page-1)*20)
     const events=this.sql(`SELECT time,action,round,player,points FROM reward_events ORDER BY id DESC LIMIT 5`).all()
-    return {...this.control(),configured,lastPoll:this.lastPoll,online:this.online,counts,jobs,events,page,pages}
+    return {...health,jobs,events,page,pages,unfinished:this.store.unfinished()}
   }
   manage(data,configured) {
     if (data.confirmed!==true) throw new Problem('请再次确认操作')
@@ -195,12 +220,19 @@ export class Rewards {
       } else {
         if (!['verified','release'].includes(data.action) || !Number.isSafeInteger(data.id))
           throw new Problem('操作无效')
-        const job=this.sql(`SELECT j.*,b.player,b.points,r.day,r.seq FROM reward_jobs j
+        const job=this.sql(`SELECT j.*,b.player,b.points,b.paid,r.day,r.seq FROM reward_jobs j
           JOIN bets b ON b.id=j.betId JOIN rounds r ON r.id=j.roundId WHERE j.id=?`).get(data.id)
         if (!job || job.version!==data.version || !(job.state==='review' || (mode==='manual' && job.state==='sent')))
           throw new Problem('记录已变化或仍在自动派发，请重新核对',409)
         if (data.action==='verified') this.confirm(job,this.store.clock(),'A')
-        else this.sql(`UPDATE reward_jobs SET state='manual',dueAt=NULL,version=version+1 WHERE id=?`).run(job.id)
+        else {
+          // 必须明确核实两边都未到账。撤销原人工标记，使旧收据永久失效。
+          if (job.paid) {
+            if (data.uncredited!==true) throw new Problem('请核实自动和手动均未到账',409)
+            this.store.mark(job.betId,1,false,this.store.clock(),'A','cancel',job.ref)
+          }
+          this.sql(`UPDATE reward_jobs SET state='manual',dueAt=NULL,version=version+1 WHERE id=?`).run(job.id)
+        }
         this.event('A',data.action,roundName(job),job.player,job.points)
       }
       this.changed()

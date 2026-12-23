@@ -52,7 +52,7 @@ try {
   const original=await api('history',a)
   assert.equal(original.stats,undefined)
   const {stats}=await api('stats',a)
-  assert.deepEqual(stats,{rounds:2,entries:2,players:1,waiting:1,wins:2,points:72,issued:36,unpaid:36})
+  assert.deepEqual(stats,{rounds:2,entries:2,players:1,waiting:1,wins:2,points:72,issued:36,unpaid:36,transferring:36,disputed:0})
   const {cursor}=await api('current',a)
   const next=await api('round',a,{action:'start',cursor})
   assert.equal(next.round.seq,2)
@@ -65,6 +65,9 @@ try {
   }
   const newToken=await login(env.STAFF_A_CODE)
   assert.deepEqual((await api('stats',newToken)).stats,stats)
+  const [open]=(await api('stats',newToken)).rewards.unfinished
+  await api('transfer',newToken,{id:open.id,total:36})
+  assert.equal((await api('stats',newToken)).stats.transferring,0)
   assert.deepEqual(await api('check',newToken),[])
   const current=await api('current',newToken)
   assert.equal(current.round.stage,'open')

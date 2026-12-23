@@ -108,6 +108,12 @@ nav [aria-current=true] {background:var(--paper);color:var(--ink)}
 .online {color:var(--dim);font-size:13px;margin-right:5px;display:flex;align-items:center;gap:8px}
 .online:before {content:"";width:7px;height:7px;border-radius:50%;background:#12aa84;box-shadow:0 0 0 4px #edf9f6}
 .online.offline:before {background:#c82742;box-shadow:none}
+#alarm {position:sticky;top:0;z-index:9;background:#932e26;color:white}
+#alarm button {display:flex;align-items:center;gap:6px;width:min(100%,1096px);height:34px;margin:auto;
+  padding:0 max(12px,var(--safe-right)) 0 max(12px,var(--safe-left));font-size:14px;text-align:left;white-space:nowrap}
+#alarm span {flex:1;overflow:hidden;text-overflow:ellipsis}
+#alarm b {font-size:13px}
+#alarm:not([hidden])~.workspace {--screen:calc(100dvh - 34px)}
 #network {text-align:center;font-size:14px;background:#ffe3de;padding:10px;color:#aa291e;position:sticky;top:0;z-index:10}
 .workspace {width:min(1096px,100%);margin:auto;padding:40px 26px 72px}
 .panel {background:var(--light);border:1px solid var(--border);border-radius:20px;padding:26px 30px;box-shadow:var(--shadow)}
@@ -247,8 +253,17 @@ dialog:has(#player-form) {width:min(380px,94%);max-height:calc(var(--screen) - v
 .winner {gap:24px}
 
 
-.filters {display:grid;grid-template-columns:1.35fr 1fr 1.35fr 1fr auto auto;align-items:center;gap:10px}
-@media(min-width:981px) {.filters [type=submit] {grid-column:5;grid-row:1}}
+.filters {display:grid;grid-template-columns:1fr 1fr auto;align-items:center;gap:10px}
+#advanced {grid-column:1/-1}
+#advanced summary,.unfinished summary {padding:6px 0;font-size:14px;font-weight:600}
+#advanced summary small {float:right;font-weight:400}
+#advanced .line {gap:6px}
+#advanced [name=seq] {flex:1}
+#advanced [name=status] {width:38%}
+.unfinished,.alert-list {padding:8px 12px;border-radius:12px;background:#fff1d9;color:#81390c}
+#unfinished:not(:empty) {margin-top:10px}
+.unfinished .records>div {display:block;padding:10px 0}
+.unfinished .btn {padding:0 12px;min-height:40px;font-size:14px}
 summary {display:flex;align-items:center;gap:9px;list-style:none;color:var(--text);font-weight:550}
 summary::-webkit-details-marker {display:none}
 summary>svg:last-child {margin-left:auto;color:var(--dim)}
@@ -609,7 +624,7 @@ dialog p {margin-top:15px}
 .transfer-line {gap:8px;white-space:nowrap;flex-wrap:wrap}
 .transfer-line span {color:#ffe19c}
 .transfer-line strong {font-size:24px;line-height:1.2}
-.transfer-line .btn {padding-inline:14px;min-height:44px;background:#f8e3ac;color:var(--ink)}
+.transfer-line .btn {padding-inline:10px;min-height:44px;font-size:14px;background:#f8e3ac;color:var(--ink)}
 #transfer p {color:#fff2cf;font-size:13px;padding-top:6px}
 #transfer:is(.changed,.offline) {background:#832e25;border-color:#832e25}
 #transfer:is(.changed,.offline) .transfer-meta {color:white}
@@ -651,13 +666,13 @@ dialog p {margin-top:15px}
   #batch,.transfer-line,.transfer-meta {font-size:13px;gap:5px}
   .breakdown summary {gap:3px}
   .transfer-line strong {font-size:20px}
-  .transfer-line .btn {padding-inline:10px}
+  .transfer-line .btn {padding-inline:6px;font-size:13px}
   .transfer-line .icon {display:none}
   #batch .mono,.transfer-line .mono {font-size:17px}
 }
 
 /* 自动任务只读，与可手动转分的勾选区分开。 */
-#delivery {margin-top:16px;display:grid;gap:10px;overflow-wrap:anywhere}
+#delivery {margin-bottom:16px;display:grid;gap:10px;overflow-wrap:anywhere}
 #delivery .records {max-height:45dvh}
 #delivery .records>div {display:grid;gap:5px}
 #delivery summary,.held summary {font-size:14px;font-weight:600;padding:10px 0}
