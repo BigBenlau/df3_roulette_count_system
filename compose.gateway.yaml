@@ -1,0 +1,18 @@
+# 使用现有 HTTPS 入口时叠加。禁止绕过网关直连应用或伪造来源地址。
+services:
+  app:
+    ports: !override []
+    environment:
+      COOKIE_SECURE: "true"
+      TRUST_PROXY: "true"
+    networks:
+      df3_net:
+        aliases: [df3-app]
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}
+
+networks:
+  df3_net:
+    name: df3-ingress
+    external: true

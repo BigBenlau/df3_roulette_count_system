@@ -1,0 +1,28 @@
+# 使用公网 IP 证书。21425 是对外端口，3000 只在回环地址使用。
+# 先按照 README 签发名为 df3-ip 的证书，再启用此站点。
+map $http_upgrade $df3_connection {
+    default upgrade;
+    '' '';
+}
+server {
+    listen 21425 ssl;
+    server_name _;
+    ssl_certificate /etc/letsencrypt/live/df3-ip/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/df3-ip/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    gzip on;
+    gzip_min_length 1024;
+    gzip_types text/css text/javascript application/javascript image/svg+xml application/json;
+
+    client_max_body_size 128k;
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $df3_connection;
+        proxy_read_timeout 75s;
+    }
+}

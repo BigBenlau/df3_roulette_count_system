@@ -1,0 +1,18 @@
+{
+  "name": "df3-scoring",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "demo": "node scripts/demo.js",
+    "demo:lan": "node scripts/demo.js --lan",
+    "start": "node --env-file-if-exists=.env server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "ws": "8.21.0"
+  }
+}
