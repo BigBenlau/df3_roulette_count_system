@@ -3,9 +3,9 @@ info:
   title: roulette 系统自动派奖接口
   version: 1.0.0
   description: |
-    接入方通过一次 HTTPS 请求上报已核实的结果，并领取同一局内的一批奖励。
-    详细的重试、防重、全手动及验收行为见同目录 README.md。
-    主机仅供示意。使用经双方确认的测试环境及独立凭据。
+    接入方通过一个 HTTPS 接口轮询。每次可上报一局的处理结果，响应可带回任意一局的一批任务。
+    自动模式下发送空对象也会领取任务。没有指定局号查询、历史重放或只读试调功能。
+    使用独立的测试环境、密钥和账本。完整示例、断线处理和验收步骤见同目录 README.md。
 servers:
   - url: https://roulette.example.invalid:21425
     description: 占位地址。请勿向正式环境试发。
@@ -15,24 +15,38 @@ paths:
   /api/v1/rewards/poll:
     post:
       operationId: pollRouletteRewards
-      summary: 上报已核实的逐笔结果，再领取同一局内的一批奖励
+      summary: 上报一局的处理结果或只领取任务，响应返回下一批工作或空闲状态
       description: |
-        首次及空闲轮询传空对象。成功上报可以重复提交，已确认的奖励只结清一次。
-        ack 只确认列出的玩家。200 响应的 round 表示本次领取的工作，局号可重复、可回退。
-        结果未知的项目从 ack 和 review 中省略。等待重试期间，其他局仍可领取。
-        未确认项从上次交付起依次等待 10、30、60 秒，此后每次等待 60 秒，到期后由后续轮询领取。
-        按完整 ref 防止重复入账。已入账且玩家和分值一致时，只需按原局号再次确认。
-        完整 JSON 请求上限 131072 字节，禁止重复键。
+        无待上报结果时发送 {}。有结果时按原局号上报。先处理上报，再按到期时间选取可交付的任务。
+        请求与响应中的 round 可不同，局号可重复或回退。同一局可分批返回。多个客户端共用队列。
+        所有实例按完整 ref 共享防重记录。已入账且玩家和分值一致时，只需按原局号确认。
+        超时或结果未知的项目从 ack 和 review 中省略，等待期间其他局仍可交付。
+        未确认项从服务端记录上次交付起依次等待 10、30、60 秒，此后每次等待 60 秒，由后续轮询领取。
+        结果未知时重发原上报，不重复加分。相同上报的响应可能不同，每次都要处理。
+        请求和成功响应的 initial、round7Partial、round8Empty、round7Finish 示例按同名配对。
+        网关错误可能不带 JSON 正文。先检查状态码，缺失或损坏的正文不代表空闲。
       requestBody:
         required: true
+        description: UTF-8 JSON 对象，最多 131072 字节。禁止重复键、未知字段和同一请求上报多局。
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/PollRequest'
             examples:
               initial:
+                summary: 第 1 次，领取任务
                 value: {}
+              round7Partial:
+                summary: 第 2 次，仅确认第 7 局的 000
+                value: {round: '20261223-7', ack: {'000': 36}}
+              round8Empty:
+                summary: 第 3 次，确认第 8 局无人中奖。示例中此时第 7 局的 007 已到重试时间
+                value: {round: '20261223-8', ack: {}}
+              round7Finish:
+                summary: 第 4 次，复用原入账结果，补报第 7 局的 007
+                value: {round: '20261223-7', ack: {'007': 36}}
               partial:
+                summary: 独立示例，第 501 局只确认两人
                 value:
                   round: '20261226-501'
                   ack: {'123': 18, '456': 9}
@@ -41,17 +55,21 @@ paths:
                   round: '20261226-501'
                   ack: {'007': 36}
               needsReview:
+                summary: 独立示例，第 501 局确认 123，暂停 007，暂时跳过 456
                 value:
                   round: '20261226-501'
                   ack: {'123': 18}
                   review: ['007']
+              reviewOnly:
+                summary: 只有需核对的玩家时仍发送空 ack 对象
+                value: {round: '20261226-501', ack: {}, review: ['007']}
               emptyRound:
                 value:
                   round: '20261226-503'
                   ack: {}
       responses:
         '200':
-          description: 已受理本次上报或没有上报。响应只描述新工作或空闲。
+          description: 本次请求已受理。不会回显逐笔结果，也不代表整局结清。即使是重复上报，仍须处理响应。
           headers:
             Cache-Control:
               description: 避免缓存工作批次。
@@ -63,7 +81,27 @@ paths:
               schema:
                 $ref: '#/components/schemas/PollResponse'
               examples:
+                initial:
+                  summary: 第 1 次，第 7 局两笔各 36 分
+                  value:
+                    round: '20261223-7'
+                    rewards:
+                      - {player: '000', points: 36, ref: 'roulette-20261223-7-000'}
+                      - {player: '007', points: 36, ref: 'roulette-20261223-7-007'}
+                round7Partial:
+                  summary: 第 2 次，先交付第 8 局无人中奖通知
+                  value: {round: '20261223-8', rewards: []}
+                round8Empty:
+                  summary: 第 3 次，只重送已到期的 007，沿用原 ref
+                  value:
+                    round: '20261223-7'
+                    rewards:
+                      - {player: '007', points: 36, ref: 'roulette-20261223-7-007'}
+                round7Finish:
+                  summary: 第 4 次，当前无可交付任务
+                  value: {round: null}
                 firstBatch:
+                  summary: 独立示例，第 501 局三人中奖
                   value:
                     round: '20261226-501'
                     rewards:
@@ -88,45 +126,77 @@ paths:
                   value:
                     round: null
         '400':
-          description: JSON 无效或包含重复键，没有受理上报或分配工作。
+          description: 应用拒绝无效 UTF-8、空正文、JSON 语法错误或重复键。网关也可能因 Host 不匹配返回 400。
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
+              example: {error: invalid_json}
         '401':
           description: 服务凭据缺少或无效。
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
+              example: {error: unauthorized}
         '403':
-          description: poll_disabled 表示服务器未配置轮询密钥。跨站请求也会被拒绝。
+          description: 未配置轮询密钥或请求被跨站限制拒绝。已配置有效密钥时，全手动模式仍可轮询。
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                disabled:
+                  value: {error: poll_disabled}
+                crossSite:
+                  value: {error: 禁止跨站操作}
+        '405':
+          description: 方法错误。此路径只接受 POST。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {error: POST required}
         '409':
           description: |
-            上报与原记录冲突。整份不结清且不分配工作，保留原账及冲突记录。
-            若 players 列出了问题子集，可先排除该子集再上报其他已核实的玩家。
+            整份请求不新增成功确认、不执行其中正常的 review，也不分配新工作。
+            之前已确认的成功保留。冲突本身仍会被记录，相关任务可能被冻结。
+            有 players 时隔离所列项目，仅重报其余 ack 和 review。无剩余项目则不再提交该份上报。
+            无 players 时隔离整份并核对原局号、环境和交付记录。不要修改分值或重新加分。
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Conflict'}
-              example: {error: report_conflict, players: ['007']}
+              examples:
+                playerConflict:
+                  value: {error: report_conflict, players: ['007']}
+                unknownOrUndeliveredRound:
+                  value: {error: report_conflict}
         '413':
           description: 请求超出网关或服务上限。
-        '415':
-          description: 请使用 application/json。
-        '422':
-          description: 字段无效、名单重叠、重复或超出单次 50 人。
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
+              example: {error: 提交内容过大}
+        '415':
+          description: 请使用 application/json。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {error: application/json required}
+        '422':
+          description: JSON 可解析，但字段、类型、日期、序号、分值、名单或人数不符合协议。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {error: invalid_report}
         '429':
-          description: 请放慢轮询频率。有 Retry-After 时遵守指定时间。
+          description: 网关或上游限流时降低轮询频率。有 Retry-After 时遵守指定时间。
           headers:
             Retry-After:
               schema: {type: string}
               description: 等候秒数或 HTTP 日期。
         '5XX':
-          description: 服务暂时失败。结果未知时退避并重送相同的上报。
+          description: 服务或网关暂时失败。操作可能已提交，延迟重送相同的上报，不重复加分。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {error: 服务器暂时不可用，请刷新核对记录}
         default:
           description: 未预期的 HTTP 响应。不可把错误页当作奖励数据。
 components:
@@ -135,7 +205,7 @@ components:
       type: apiKey
       in: header
       name: X-Roulette-Key
-      description: 值与 roulette 服务器的 ROULETTE_REWARDS_KEY 相同。与工作人员登录及其他环境的凭据分开。
+      description: 每次传一次密钥原文，无 Bearer 前缀。与服务器 ROULETTE_REWARDS_KEY 一致，区分大小写。仅含 32 至 128 个英文字母、数字、下划线或连字符。不要发送到其他主机。
   schemas:
     Player:
       type: string
@@ -145,8 +215,8 @@ components:
       description: 三位数字字符串，保留前导零。
     Round:
       type: string
-      pattern: '^[0-9]{8}-[1-9][0-9]*$'
-      description: UTC+8 有效开奖日期 YYYYMMDD 加当日局号。日期及原局存在性由应用再验证。
+      pattern: '^[0-9]{8}-[1-9][0-9]{0,15}$'
+      description: UTC+8 开奖日 YYYYMMDD 加连字符及当日正整数局号。应用另校验日期有效、序号不超过 9007199254740991 以及原局的交付状态。跨日重试仍用原值。
     Points:
       type: integer
       enum: [2, 9, 18, 36]
@@ -159,14 +229,15 @@ components:
       type: object
       additionalProperties: false
       maxProperties: 0
-      description: 只领取下一批。
+      description: 空对象只领取下一批，无上报。在自动模式下会记录实际交付。
     Report:
       type: object
       additionalProperties: false
       required: [round, ack]
       description: |
         一份上报仅属一局。ack 键和 review 项目不可重叠，合计最多 50 人。
-        重叠、总人数及原工作关联由应用层验证。空 ack 不会结清有奖励的局。
+        重叠、总人数及原工作关联由应用层验证。上报无需也不接受 ref。
+        空 ack 可确认无人中奖通知。在有奖励的局中，空 ack 不会确认任何玩家。
       properties:
         round:
           $ref: '#/components/schemas/Round'
@@ -177,7 +248,7 @@ components:
             $ref: '#/components/schemas/Player'
           additionalProperties:
             $ref: '#/components/schemas/Points'
-          description: 已入账的玩家编号与实际分数。上次已接受的相同结果可再上报。
+          description: 键为原三位玩家编号，值为已入账且与交付一致的积分增量。必须是对象，即使为空也要保留。相同结果可再上报。
         review:
           type: array
           minItems: 1
@@ -185,7 +256,7 @@ components:
           uniqueItems: true
           items:
             $ref: '#/components/schemas/Player'
-          description: 已发现具体冲突的原玩家。暂时超时的玩家请略过。
+          description: 送交人工核对的原玩家编号，待确认的该笔将暂停重送。临时超时请略过。无核对项则省略字段。处于待核对状态时直接补报成功会返回 409。
     PollResponse:
       oneOf:
         - $ref: '#/components/schemas/Idle'
@@ -197,7 +268,7 @@ components:
       properties:
         round:
           type: 'null'
-      description: 无可交付项目或已切换全手动。仍可受理已交付奖励的确认。
+      description: 无当前可交付项目或处于全手动。可能仍有未到期或待核对的奖励。响应没有 rewards 字段，无需回报空闲状态。
     Batch:
       type: object
       additionalProperties: false
@@ -211,7 +282,7 @@ components:
           uniqueItems: true
           items:
             $ref: '#/components/schemas/Reward'
-          description: 每批仅含一局，当前最多返回 10 笔，协议允许最多 50 笔。空数组表示无人中奖。每批 player 和 ref 各自唯一。
+          description: 每批仅含一局，当前最多返回 10 笔，协议允许最多 50 笔。空数组为无人中奖通知，按原局上报空 ack。接入方另校验同批 player 和 ref 各自唯一。
     Reward:
       type: object
       additionalProperties: false
@@ -223,8 +294,8 @@ components:
           $ref: '#/components/schemas/Points'
         ref:
           type: string
-          pattern: '^roulette-[0-9]{8}-[1-9][0-9]*-[0-9]{3}$'
-          description: 格式为 roulette-<round>-<player>。请保留固定前缀及完整原值，重试、跨日及重启时不变。
+          pattern: '^roulette-[0-9]{8}-[1-9][0-9]{0,15}-[0-9]{3}$'
+          description: 接入方须核对完整值等于 roulette-<外层 round>-<本笔 player>。按该值防重，重试、跨日及重启时不变。
     Error:
       type: object
       required: [error]
@@ -242,6 +313,7 @@ components:
           const: report_conflict
         players:
           type: array
+          description: 发生冲突的原玩家编号。局号不存在或整局从未交付时省略此字段。
           minItems: 1
           maxItems: 50
           uniqueItems: true
