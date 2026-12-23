@@ -1,0 +1,247 @@
+openapi: 3.1.0
+info:
+  title: DF3 积分派发轮询
+  version: 1.0.0
+  description: |
+    v1.0.0 接口规范。DF3 提供接口，积分系统原应用内的后台任务主动调用。
+    详细的重试、防重、全手动及验收行为见同目录 README.md。
+    主机仅供示意。使用经双方确认的测试环境及独立凭据。
+servers:
+  - url: https://df3.example.invalid:21425
+    description: 占位地址。请勿向正式环境试发。
+security:
+  - RewardsKey: []
+paths:
+  /api/v1/rewards/poll:
+    post:
+      operationId: pollDF3Rewards
+      summary: 上报已核实的逐笔结果，再领取同一局内的一批奖励
+      description: |
+        首次及空闲轮询传空对象。成功上报可以重复提交，已确认的奖励只结清一次。
+        200 响应内的 round 只描述新领取的工作，每次可能不同。
+        结果未知的项目不放进 ack 或 review，DF3 会在到期后按原 ref 重新交付。
+        完整 JSON 请求上限 131072 字节，禁止重复键。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PollRequest'
+            examples:
+              initial:
+                value: {}
+              partial:
+                value:
+                  round: '20261226-501'
+                  ack: {'123': 18, '456': 9}
+              afterRetry:
+                value:
+                  round: '20261226-501'
+                  ack: {'007': 36}
+              needsReview:
+                value:
+                  round: '20261226-501'
+                  ack: {'123': 18}
+                  review: ['007']
+              emptyRound:
+                value:
+                  round: '20261226-503'
+                  ack: {}
+      responses:
+        '200':
+          description: 已受理本次上报或没有上报。响应只描述新工作或空闲。
+          headers:
+            Cache-Control:
+              description: 避免缓存工作批次。
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PollResponse'
+              examples:
+                firstBatch:
+                  value:
+                    round: '20261226-501'
+                    rewards:
+                      - {player: '007', points: 36, ref: 'DF3-20261226-501-007'}
+                      - {player: '123', points: 18, ref: 'DF3-20261226-501-123'}
+                      - {player: '456', points: 9, ref: 'DF3-20261226-501-456'}
+                nextRound:
+                  value:
+                    round: '20261226-502'
+                    rewards:
+                      - {player: '789', points: 2, ref: 'DF3-20261226-502-789'}
+                retryBatch:
+                  value:
+                    round: '20261226-501'
+                    rewards:
+                      - {player: '007', points: 36, ref: 'DF3-20261226-501-007'}
+                noWinners:
+                  value:
+                    round: '20261226-503'
+                    rewards: []
+                idleOrManual:
+                  value:
+                    round: null
+        '400':
+          description: JSON 无效或包含重复键，没有受理上报或分配工作。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '401':
+          description: 服务凭据缺少或无效。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '403':
+          description: 此来源或凭据无权运行该动作。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '409':
+          description: |
+            上报与原记录冲突。整份不结清且不分配工作，保留原账及冲突记录。
+            若 players 列出了问题子集，可先排除该子集再上报其他已核实的玩家。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Conflict'}
+              example: {error: report_conflict, players: ['007']}
+        '413':
+          description: 请求超出网关或服务上限。
+        '415':
+          description: 请使用 application/json。
+        '422':
+          description: 字段无效、名单重叠、重复或超出单次 50 人。
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '429':
+          description: 请放慢轮询频率。有 Retry-After 时遵守指定时间。
+          headers:
+            Retry-After:
+              schema: {type: string}
+              description: 等候秒数或 HTTP 日期。
+        '5XX':
+          description: 服务暂时失败。结果未知时退避并重送相同的上报。
+        default:
+          description: 未预期的 HTTP 响应。不可把错误页当作奖励数据。
+components:
+  securitySchemes:
+    RewardsKey:
+      type: apiKey
+      in: header
+      name: X-DF3-Key
+      description: 专用服务凭据，与工作人员登录及测试环境分开。
+  schemas:
+    Player:
+      type: string
+      pattern: '^[0-9]{3}$'
+      minLength: 3
+      maxLength: 3
+      description: 三位数字字符串，保留前导零。
+    Round:
+      type: string
+      pattern: '^[0-9]{8}-[1-9][0-9]*$'
+      description: UTC+8 有效开奖日期 YYYYMMDD 加当日局号。日期及原局存在性由应用再验证。
+    Points:
+      type: integer
+      enum: [2, 9, 18, 36]
+      description: 本笔正向积分增量。
+    PollRequest:
+      oneOf:
+        - $ref: '#/components/schemas/Fetch'
+        - $ref: '#/components/schemas/Report'
+    Fetch:
+      type: object
+      additionalProperties: false
+      maxProperties: 0
+      description: 只领取下一批。
+    Report:
+      type: object
+      additionalProperties: false
+      required: [round, ack]
+      description: |
+        一份上报仅属一局。ack 键和 review 项目不可重叠，合计最多 50 人。
+        重叠、总人数及原工作关联由应用层验证。空 ack 不会结清有奖励的局。
+      properties:
+        round:
+          $ref: '#/components/schemas/Round'
+        ack:
+          type: object
+          maxProperties: 50
+          propertyNames:
+            $ref: '#/components/schemas/Player'
+          additionalProperties:
+            $ref: '#/components/schemas/Points'
+          description: 已入账的玩家编号与实际分数。上次已接受的相同结果可再上报。
+        review:
+          type: array
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Player'
+          description: 已发现具体冲突的原玩家。暂时超时的玩家请略过。
+    PollResponse:
+      oneOf:
+        - $ref: '#/components/schemas/Idle'
+        - $ref: '#/components/schemas/Batch'
+    Idle:
+      type: object
+      additionalProperties: false
+      required: [round]
+      properties:
+        round:
+          type: 'null'
+      description: 无可交付项目或已切换全手动。仍可受理已交付奖励的确认。
+    Batch:
+      type: object
+      additionalProperties: false
+      required: [round, rewards]
+      properties:
+        round:
+          $ref: '#/components/schemas/Round'
+        rewards:
+          type: array
+          maxItems: 50
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Reward'
+          description: 一局内可处理的部分或全部。空数组只表示无人中奖。每批 player 和 ref 各自唯一。
+    Reward:
+      type: object
+      additionalProperties: false
+      required: [player, points, ref]
+      properties:
+        player:
+          $ref: '#/components/schemas/Player'
+        points:
+          $ref: '#/components/schemas/Points'
+        ref:
+          type: string
+          pattern: '^DF3-[0-9]{8}-[1-9][0-9]*-[0-9]{3}$'
+          description: 必须等于 DF3- 加完整局号、连字符及三位玩家编号。重试、跨日及重启时不变。
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          minLength: 1
+    Conflict:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
+          const: report_conflict
+        players:
+          type: array
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Player'
