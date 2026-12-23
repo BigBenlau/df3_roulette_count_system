@@ -5,6 +5,7 @@ import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {Store} from '../store.js'
 import {parsePoll} from '../protocol.js'
+import {runRewards} from '../docs/rewards/client.mjs'
 
 const first='20261226-1'
 const idle={round:null}
@@ -373,4 +374,100 @@ test('成功轮询不等于确认，空局单独计数，超时报警，确认�
   assert.ok(status().lastConfirm)
   assert.deepEqual(status().alerts,[])
   assert.equal(status().counts.empty,0)
+})
+
+// 以服务端真实队列和模拟时钟驱动接入示例。无需网络、密钥或实际积分。
+const clientOptions={origin:'https://roulette.example.invalid:21425',key:'x'.repeat(32),notice:()=>{}}
+test('接入示例：入账后超时、上报回包丢失、补报领新局、空局重送，最终只入账一次',async t=>{
+  const s=setup(t,{disk:true})
+  s.draw([['000','00'],['007','00']],'00')
+  s.draw([['999','red']],'0')
+  s.draw([['789','black']])
+  const stop=new AbortController(), ledger=new Map(), calls=[], credits=[]
+  let balance=0, attempts=0
+  function credit({ref,player,points}) {
+    credits.push(ref)
+    if (!ledger.has(ref)) {
+      ledger.set(ref,{player,points})
+      balance+=points
+      if (player==='007') throw Error('已到账，接入方未拿到加分结果')
+    }
+    return ledger.get(ref).player===player && ledger.get(ref).points===points
+  }
+  await runRewards({...clientOptions,credit,signal:stop.signal},{
+    send(url,{body}) {
+      if (++attempts>15) { stop.abort(); throw Error('超出测试次数') }
+      const request=JSON.parse(body)
+      const result=s.poll(request)
+      calls.push({request,result})
+      if (calls.length===2) {
+        s.restart()
+        throw Error('服务器已确认 000，返回的空局丢失')
+      }
+      if (!s.status().counts.total && !s.status().counts.empty) stop.abort()
+      return Response.json(result)
+    },
+    wait:ms=>s.advance(ms/1000)
+  })
+  assert.deepEqual(calls[1].request,{round:first,ack:{'000':36}})
+  assert.deepEqual(calls[1].result,{round:'20261226-2',rewards:[]})
+  assert.deepEqual(calls[2].request,calls[1].request)
+  assert.equal(calls[2].result.round,'20261226-3')
+  assert.deepEqual(calls[3].request,{round:'20261226-3',ack:{'789':2}})
+  assert.deepEqual(calls.slice(-2).map(c=>c.request),[
+    {round:first,ack:{'007':36}},{round:'20261226-2',ack:{}}
+  ])
+  assert.deepEqual(credits.map(ref=>ref.slice(-3)),['000','007','789','007'])
+  assert.equal(credits[1],credits[3])
+  assert.equal(balance,74)
+  assert.equal(s.db.stats().issued,74)
+  assert.equal(s.status().counts.total+s.status().counts.empty,0)
+  assert.deepEqual(s.db.reconcile(),[])
+})
+
+test('接入示例：断网、限流、服务异常、损坏的批次重试原请求，冲突时只补报其他人',async ()=>{
+  const stop=new AbortController(), calls=[], waits=[], credits=[]
+  const batch={round:first,rewards:['007','123'].map(player=>({player,points:36,ref:'roulette-'+first+'-'+player}))}
+  const replies=[Response.json(batch),null,new Response('',{status:429,headers:{'Retry-After':'7'}}),
+    new Response('',{status:503}),new Response('{'),Response.json({...batch,rewards:[...batch.rewards,batch.rewards[0]]}),
+    Response.json({round:first,rewards:[{...batch.rewards[0],ref:'bad'}]}),
+    Response.json({error:'report_conflict',players:['007']},{status:409}),Response.json(idle)]
+  await runRewards({...clientOptions,signal:stop.signal,credit:item=>{credits.push(item.player);return true}},{
+    send(url,options) {
+      calls.push({url:url.href,...options})
+      const reply=replies.shift()
+      if (!replies.length) stop.abort()
+      if (!reply) throw Error('断网')
+      return reply
+    }, wait:ms=>waits.push(ms)
+  })
+  for (const call of calls) {
+    assert.equal(call.url,clientOptions.origin+'/api/v1/rewards/poll')
+    assert.equal(call.method,'POST')
+    assert.equal(call.redirect,'manual')
+    assert.equal(call.headers['X-Roulette-Key'],clientOptions.key)
+    assert.equal(call.headers['Content-Type'],'application/json')
+  }
+  assert.deepEqual(credits,['007','123'])
+  assert.deepEqual(waits,[2000,7000,10000,30000,60000,60000])
+  assert.equal(calls[0].body,'{}')
+  assert.equal(new Set(calls.slice(1,-1).map(c=>c.body)).size,1)
+  assert.deepEqual(JSON.parse(calls[1].body),{round:first,ack:{'007':36,'123':36}})
+  assert.deepEqual(JSON.parse(calls.at(-1).body),{round:first,ack:{'123':36}})
+})
+
+test('接入示例：拒绝明文地址，遇到重定向或鉴权错误停止，未核实入账不能回报',async ()=>{
+  const options={...clientOptions,credit:()=>({queued:true})}
+  const send=()=>new Response('',{status:401})
+  await assert.rejects(runRewards({...options,origin:'http://localhost'},{send}),/HTTPS/)
+  for (const status of [301,401,403,422])
+    await assert.rejects(runRewards(options,{send:()=>new Response('',{status})}),new RegExp('HTTP '+status))
+  const calls=[],stop=new AbortController()
+  await runRewards({...options,signal:stop.signal},{wait:()=>{},send(url,{body}){
+    calls.push(body)
+    if (calls.length===1) return Response.json({round:first,rewards:[{player:'007',points:36,ref:'roulette-'+first+'-007'}]})
+    stop.abort()
+    return Response.json(idle)
+  }})
+  assert.deepEqual(calls,['{}','{}'])
 })
