@@ -1,13 +1,13 @@
 openapi: 3.1.0
 info:
-  title: DF3 积分派发轮询
+  title: roulette 系统自动派奖接口
   version: 1.0.0
   description: |
-    v1.0.0 接口规范。DF3 提供接口，积分系统原应用内的后台任务主动调用。
+    接入方通过一次 HTTPS 请求上报已核实的结果，并领取同一局内的一批奖励。
     详细的重试、防重、全手动及验收行为见同目录 README.md。
     主机仅供示意。使用经双方确认的测试环境及独立凭据。
 servers:
-  - url: https://df3.example.invalid:21425
+  - url: https://roulette.example.invalid:21425
     description: 占位地址。请勿向正式环境试发。
 security:
   - RewardsKey: []
@@ -19,7 +19,7 @@ paths:
       description: |
         首次及空闲轮询传空对象。成功上报可以重复提交，已确认的奖励只结清一次。
         200 响应内的 round 只描述新领取的工作，每次可能不同。
-        结果未知的项目不放进 ack 或 review，DF3 会在到期后按原 ref 重新交付。
+        结果未知的项目不放进 ack 或 review，roulette 系统会在交付期限到达后按原 ref 重新交付。
         完整 JSON 请求上限 131072 字节，禁止重复键。
       requestBody:
         required: true
@@ -209,7 +209,7 @@ components:
           uniqueItems: true
           items:
             $ref: '#/components/schemas/Reward'
-          description: 一局内可处理的部分或全部。空数组只表示无人中奖。每批 player 和 ref 各自唯一。
+          description: 每批仅含一局，当前最多返回 10 笔，协议允许最多 50 笔。空数组表示无人中奖。每批 player 和 ref 各自唯一。
     Reward:
       type: object
       additionalProperties: false
@@ -222,7 +222,7 @@ components:
         ref:
           type: string
           pattern: '^DF3-[0-9]{8}-[1-9][0-9]*-[0-9]{3}$'
-          description: 必须等于 DF3- 加完整局号、连字符及三位玩家编号。重试、跨日及重启时不变。
+          description: 格式为 DF3-<round>-<player>。请保留固定前缀及完整原值，重试、跨日及重启时不变。
     Error:
       type: object
       required: [error]
