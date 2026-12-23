@@ -107,14 +107,14 @@ test('部分确认、回包遗失、下一局不阻塞、重启后按原流水�
   assert.equal(s.db.stats().issued,27)
   s.restart()
   assert.equal(s.status().mode,'auto')
-  s.advance(29)
+  s.advance(9)
   assert.deepEqual(s.poll(),idle)
   s.advance(1)
   assert.deepEqual(s.poll(),{round:first,rewards:[original.rewards[0]]})
   assert.deepEqual(s.poll(),lost)
   s.poll({round:lost.round,ack:{'789':2}})
   assert.equal(s.db.stats().issued,29)
-  for(const wait of [60,120,300,300]) {
+  for(const wait of [30,60,60]) {
     s.advance(wait-1)
     assert.deepEqual(s.poll(),idle)
     s.advance(1)
@@ -261,8 +261,8 @@ test('待核对列表可翻页，迟到确认和过期网页不能重复派发',
   assert.equal(db.stats().issued,0)
 })
 
-test('模拟积分端已入账但未上报，按原 ref 重取只增加一笔',t=>{
-  const {db,draw,poll,advance}=setup(t)
+test('部分确认后先交付无人中奖局，确认空局时仅重送漏报的原 ref，重复入账被拦截',t=>{
+  const {db,draw,poll,advance,status}=setup(t)
   const ledger=new Map()
   let balance=0
   function credit({ref,player,points}) {
@@ -272,17 +272,26 @@ test('模拟积分端已入账但未上报，按原 ref 重取只增加一笔',t
     }
     return ledger.get(ref)
   }
-  draw()
-  credit(poll().rewards[0])
-  advance(30)
-  const retry=poll()
+  draw([['000','00'],['007','00'],['999','0']],'00')
+  draw([['123','red'],['789','black']],'0')
+  const batch=poll()
+  batch.rewards.forEach(credit)
+  assert.equal(balance,72)
+  const empty=poll({round:batch.round,ack:{'000':36}})
+  assert.deepEqual(empty,{round:'20261226-2',rewards:[]})
+  assert.equal(db.stats().issued,36)
+  advance(10)
+  const retry=poll({round:empty.round,ack:{}})
+  assert.deepEqual(retry,{round:first,rewards:[{player:'007',points:36,ref:'roulette-'+first+'-007'}]})
+  assert.equal(status().counts.empty,0)
   const {player,points}=credit(retry.rewards[0])
   const ack={round:retry.round,ack:{[player]:points}}
-  poll(ack)
-  poll(ack)
-  assert.equal(balance,36)
+  assert.deepEqual(poll(ack),idle)
+  assert.deepEqual(poll(ack),idle)
+  assert.equal(balance,72)
   assert.equal(db.stats().issued,balance)
-  assert.equal(db.audit(1).length,1)
+  assert.equal(status().counts.total,0)
+  assert.equal(db.audit(2).length,1)
 })
 
 test('手动标记后收到迟到回执，冻结整批，重启后仍报警；核实不二次入账',t=>{

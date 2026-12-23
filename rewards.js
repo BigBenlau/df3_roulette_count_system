@@ -1,6 +1,6 @@
 import { Problem } from './protocol.js'
 
-const delay=[30,60,120,300]
+const retrySeconds=[10,30,60]
 const batchSize=10
 const refPrefix='roulette-'
 const roundName=r=>r.day.replaceAll('-','')+'-'+r.seq
@@ -82,7 +82,7 @@ export class Rewards {
     if (!added.changes) this.sql(`INSERT INTO reward_jobs(roundId,ref,state,dueAt)
       VALUES(?,?,'queued',?)`).run(id,round,now)
   }
-  // 先保存交付期限再返回。响应丢失时，相同 ref 到期后可再次领取。
+  // 按可交付时间选批次。等待重试的单笔奖励不阻塞其他局。
   claim(now) {
     const next=this.sql(`SELECT roundId FROM reward_jobs WHERE dueAt<=? ORDER BY dueAt,id LIMIT 1`).get(now)
     if (!next) return idle
@@ -93,7 +93,8 @@ export class Rewards {
       firstAt=COALESCE(firstAt,?),lastAt=?,dueAt=? WHERE id=?`)
     const rewards=[]
     for (const {id,attempts,player,points,ref} of jobs) {
-      deliver.run(now,now,now+1000*delay[Math.min(attempts,delay.length-1)],id)
+      const wait=retrySeconds[Math.min(attempts,retrySeconds.length-1)]
+      deliver.run(now,now,now+1000*wait,id)
       if (player!==null) rewards.push({player,points,ref})
     }
     return {round:roundName(jobs[0]),rewards}
